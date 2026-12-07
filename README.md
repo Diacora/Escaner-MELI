@@ -21,13 +21,19 @@ The app does not store names, phone numbers, or full addresses. It only saves th
 
 ## Screenshots
 
-| Dashboard | Join a session |
+| Scanner | Dashboard |
 | --- | --- |
-| ![Manager dashboard](docs/screenshots/manager-dashboard.jpg) | ![Session QR](docs/screenshots/session-qr.jpg) |
+| ![Scanner screen](docs/screenshots/scanner.jpeg) | ![Manager dashboard](docs/screenshots/manager-dashboard.jpg) |
 
-| Team | History |
+The scanner screen shows the active Sort mode, online status, package count, QR session button, flashlight and manual entry controls, and the real time scan history below the camera view.
+
+| Join a session | Team |
 | --- | --- |
-| ![Team roster](docs/screenshots/team-roster-drawer.jpg) | ![Session history](docs/screenshots/session-history.jpg) |
+| ![Session QR](docs/screenshots/session-qr.jpg) | ![Team roster](docs/screenshots/team-roster-drawer.jpg) |
+
+| History |
+| --- |
+| ![Session history](docs/screenshots/session-history.jpg) |
 
 ## How it works
 
