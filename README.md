@@ -233,8 +233,3 @@ Optional live scanner capture or demo GIF:
 ![Live Scanner Demo](./docs/screenshots/scanner.gif)
 -->
 
----
-
-## License
-
-This project is licensed under the MIT License — see [LICENSE](./LICENSE) for details.
