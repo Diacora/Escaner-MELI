@@ -6,6 +6,18 @@ Designed for last-mile delivery depots operating under unreliable warehouse conn
 
 ---
 
+## Why I built it
+
+I built Escaner Meli for a Mercado Libre delivery agency in Reynosa that handles around 300 packages per day with a small team of drivers. The daily problem was sorting packages by neighborhood and driver quickly, even with weak connectivity.
+
+The app scans package labels offline, extracts the delivery area, prevents duplicate scans, and syncs team sessions through Firestore when connection is available. I designed it to avoid storing personal data such as names, phone numbers, or full addresses.
+
+## Current limitations
+
+This is an internal pilot. The current Firestore rules are intentionally simple for pilot use and do not yet include per-agency authentication. Before production use with real operational data, the next step is Firebase Auth with per-agency rules.
+
+I used AI coding tools during development, but I directed the product decisions, tested the scanner with real package labels, reviewed the generated code, and fixed the behavior based on field use.
+
 ## Core Architecture & Engineering Highlights
 
 ```mermaid
