@@ -1,0 +1,32 @@
+[
+  {
+    "cp": "88715",
+    "nombre_oficial": "LOMA REAL",
+    "aliases": ["LOMA REAL", "COLINAS DE LOMA REAL", "JARDINES DE LOMA REAL", "LOS PINOS DE LOMA REAL"]
+  },
+  {
+    "cp": "88715",
+    "nombre_oficial": "VENTURA",
+    "aliases": ["VENTURA", "FRACC VENTURA"]
+  },
+  {
+    "cp": "88715",
+    "nombre_oficial": "LOMA BONITA",
+    "aliases": ["LOMA BONITA", "FRACC LOMA BONITA"]
+  },
+  {
+    "cp": "88715",
+    "nombre_oficial": "LOS FRESNOS RESIDENCIAL",
+    "aliases": ["LOS FRESNOS", "FRESNOS", "LOS FRESNOS RESIDENCIAL"]
+  },
+  {
+    "cp": "88733",
+    "nombre_oficial": "SAN VALENTIN",
+    "aliases": ["SAN VALENTIN", "FRACC SAN VALENTIN"]
+  },
+  {
+    "cp": "88614",
+    "nombre_oficial": "LAS HACIENDAS",
+    "aliases": ["LAS HACIENDAS", "HACIENDAS", "FRACC LAS HACIENDAS"]
+  }
+]

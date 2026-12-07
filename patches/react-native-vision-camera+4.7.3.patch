@@ -1,0 +1,102 @@
+diff --git a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraDeviceDetails.kt b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraDeviceDetails.kt
+index 76b6ab0..1e67c68 100644
+--- a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraDeviceDetails.kt
++++ b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraDeviceDetails.kt
+@@ -7,7 +7,7 @@ import android.util.Log
+ import android.util.Range
+ import android.util.Size
+ import android.util.SizeF
+-import androidx.camera.camera2.internal.Camera2CameraInfoImpl
++import androidx.camera.camera2.interop.Camera2CameraInfo
+ import androidx.camera.core.CameraInfo
+ import androidx.camera.core.DynamicRange
+ import androidx.camera.core.FocusMeteringAction
+@@ -64,10 +64,14 @@ class CameraDeviceDetails(private val cameraInfo: CameraInfo, extensionsManager:
+   private val cameraInfoInternal = cameraInfo as CameraInfoInternal
+ 
+   // Camera2 specific props
+-  private val camera2Details = cameraInfo as? Camera2CameraInfoImpl
+-  private val physicalDeviceIds = camera2Details?.cameraCharacteristicsMap?.keys ?: emptySet()
++  private val camera2Info = try {
++    Camera2CameraInfo.from(cameraInfo)
++  } catch (e: Throwable) {
++    null
++  }
++  private val physicalDeviceIds = camera2Info?.cameraCharacteristicsMap?.keys ?: emptySet()
+   private val isMultiCam = physicalDeviceIds.size > 1
+-  private val cameraHardwareLevel = camera2Details?.cameraCharacteristicsCompat?.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
++  private val cameraHardwareLevel = camera2Info?.getCameraCharacteristic(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+   private val hardwareLevel = HardwareLevel.fromCameraHardwareLevel(
+     cameraHardwareLevel ?: CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+   )
+@@ -188,13 +192,7 @@ class CameraDeviceDetails(private val cameraInfo: CameraInfo, extensionsManager:
+   }
+ 
+   private fun getMinFocusDistanceCm(): Double {
+-    val device = cameraInfo as? Camera2CameraInfoImpl
+-    if (device == null) {
+-      // Device is not a Camera2 device.
+-      return 0.0
+-    }
+-
+-    val distance = device.cameraCharacteristicsCompat.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
++    val distance = camera2Info?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+     if (distance == null || distance == 0f) return 0.0
+     if (distance.isNaN() || distance.isInfinite()) return 0.0
+     // distance is in "diopters", meaning 1/meter. Convert to meters, then centi-meters
+@@ -202,13 +200,7 @@ class CameraDeviceDetails(private val cameraInfo: CameraInfo, extensionsManager:
+   }
+ 
+   private fun getIsoRange(): Range<Int> {
+-    val device = cameraInfo as? Camera2CameraInfoImpl
+-    if (device == null) {
+-      // Device is not a Camera2 device.
+-      return Range(0, 0)
+-    }
+-
+-    val range = device.cameraCharacteristicsCompat.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
++    val range = camera2Info?.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+     return range ?: Range(0, 0)
+   }
+ 
+@@ -230,9 +222,9 @@ class CameraDeviceDetails(private val cameraInfo: CameraInfo, extensionsManager:
+ 
+   private fun getDeviceTypes(): List<DeviceType> {
+     val defaultList = listOf(DeviceType.WIDE_ANGLE)
+-    val camera2Details = camera2Details ?: return defaultList
++    val map = camera2Info?.cameraCharacteristicsMap ?: return defaultList
+ 
+-    val deviceTypes = camera2Details.cameraCharacteristicsMap.map { (_, characteristics) ->
++    val deviceTypes = map.map { (_, characteristics) ->
+       val sensorSize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return@map DeviceType.WIDE_ANGLE
+       val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: return@map DeviceType.WIDE_ANGLE
+       val fov = getMaxFieldOfView(focalLengths, sensorSize)
+@@ -263,9 +255,8 @@ class CameraDeviceDetails(private val cameraInfo: CameraInfo, extensionsManager:
+   }
+ 
+   private fun getMaxFieldOfView(): Double {
+-    val characteristics = camera2Details?.cameraCharacteristicsCompat ?: return 0.0
+-    val sensorSize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return 0.0
+-    val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: return 0.0
++    val sensorSize = camera2Info?.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return 0.0
++    val focalLengths = camera2Info?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: return 0.0
+     return getMaxFieldOfView(focalLengths, sensorSize)
+   }
+ }
+diff --git a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
+index 0386478..da42116 100644
+--- a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
++++ b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
+@@ -68,6 +68,12 @@ class CameraDevicesManager(private val reactContext: ReactApplicationContext) :
+         Log.i(TAG, "Initializing ExtensionsManager...")
+         extensionsManager = ExtensionsManager.getInstanceAsync(reactContext, cameraProvider!!).await(executor)
+         Log.i(TAG, "Successfully initialized!")
++        // New Arch: getConstants()/initialize() run before the provider is ready, so JS receives an empty device list.
++        try {
++          sendAvailableDevicesChangedEvent()
++        } catch (e: Throwable) {
++          Log.w(TAG, "Failed to emit devices after init: ${e.message}")
++        }
+       } catch (error: Throwable) {
+         Log.e(TAG, "Failed to initialize ProcessCameraProvider/ExtensionsManager! Error: ${error.message}", error)
+       }

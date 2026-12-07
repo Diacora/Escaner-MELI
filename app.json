@@ -1,0 +1,51 @@
+{
+  "expo": {
+    "name": "EscanerMeli",
+    "slug": "EscanerMeli",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./assets/icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FFE600"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "$(PRODUCT_NAME) necesita acceso a la cámara para leer códigos de barras y OCR."
+      }
+    },
+    "android": {
+      "package": "com.diacora.escanermeli",
+      "adaptiveIcon": {
+        "backgroundColor": "#FFE600",
+        "foregroundImage": "./assets/icon.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "android.permission.CAMERA"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/icon.png"
+    },
+    "plugins": [
+      [
+        "react-native-vision-camera",
+        {
+          "cameraPermissionText": "$(PRODUCT_NAME) necesita acceso a la cámara para leer códigos de barras y OCR.",
+          "enableCodeScanner": true,
+          "enableFrameProcessors": false
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "19c228c6-770a-4044-b2d2-9229c3b64967"
+      }
+    },
+    "owner": "diacora"
+  }
+}

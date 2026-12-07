@@ -1,0 +1,117 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isImmutablePackageIdentityUnchanged(oldData, newData) {
+      return newData.code == oldData.code
+        && newData.scannedBy == oldData.scannedBy
+        && newData.scannedAt == oldData.scannedAt;
+    }
+
+    function isTransferUpdate(oldData, newData) {
+      return newData.diff(oldData).affectedKeys()
+          .hasOnly(['zoneId', 'assignedTo', 'transferLog', 'updatedAt', 'status'])
+        && newData.zoneId is string
+        && newData.assignedTo is string
+        && newData.transferLog is list
+        && newData.transferLog.size() >= oldData.transferLog.size();
+    }
+
+    function isReturnUpdate(oldData, newData) {
+      return oldData.status != 'returned'
+        && newData.status == 'returned'
+        && newData.diff(oldData).affectedKeys()
+          .hasOnly(['status', 'returnedAt', 'updatedAt']);
+    }
+
+    function isNeedsReviewResolution(oldData, newData) {
+      return oldData.status == 'needs_review'
+        && newData.status in ['scanned', 'picked_up']
+        && newData.diff(oldData).affectedKeys()
+          .hasOnly(['colonia', 'cp', 'zoneId', 'assignedTo', 'status', 'updatedAt'])
+        && newData.colonia is string
+        && newData.zoneId is string
+        && newData.assignedTo is string;
+    }
+
+    match /agency_config/{docId} {
+      allow read: if true;
+      allow create, update: if docId == 'zones'
+        && request.resource.data.keys().hasOnly(['zones'])
+        && request.resource.data.zones is map;
+      allow delete: if false;
+    }
+
+    match /sessions/{sessionId} {
+      allow read: if true;
+
+      allow create: if request.resource.data.id == sessionId
+        && request.resource.data.keys().hasOnly([
+          'id', 'status', 'expectedCount', 'createdAt', 'createdBy',
+          'updatedAt', 'closedAt', 'zones', 'participants', 'counts'
+        ])
+        && request.resource.data.status in ['open', 'locked', 'closed']
+        && request.resource.data.createdBy is string
+        && request.resource.data.createdBy.size() > 0
+        && request.resource.data.createdBy.size() <= 80
+        && request.resource.data.counts is map
+        && (!('expectedCount' in request.resource.data)
+            || request.resource.data.expectedCount == null
+            || request.resource.data.expectedCount is int)
+        && (!('zones' in request.resource.data) || request.resource.data.zones is map)
+        && (!('participants' in request.resource.data) || request.resource.data.participants is map);
+
+      allow update: if (!('id' in resource.data) || request.resource.data.id == resource.data.id)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'id', 'status', 'expectedCount', 'updatedAt', 'closedAt',
+          'zones', 'participants', 'counts'
+        ])
+        && request.resource.data.status in ['open', 'locked', 'closed']
+        && (!('expectedCount' in request.resource.data)
+            || request.resource.data.expectedCount == null
+            || request.resource.data.expectedCount is int)
+        && (!('zones' in request.resource.data) || request.resource.data.zones is map)
+        && (!('participants' in request.resource.data) || request.resource.data.participants is map)
+        && (!('counts' in request.resource.data) || request.resource.data.counts is map);
+
+      allow delete: if false;
+
+      match /packages/{code} {
+        allow read: if true;
+
+        allow create: if !exists(/databases/$(database)/documents/sessions/$(sessionId)/packages/$(code))
+          && (
+            (
+              exists(/databases/$(database)/documents/sessions/$(sessionId))
+              && get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'open'
+            )
+            || (
+              !exists(/databases/$(database)/documents/sessions/$(sessionId))
+              && getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'open'
+            )
+          )
+          && request.resource.data.keys().hasOnly([
+            'code', 'colonia', 'cp', 'rawColoniaHint', 'zoneId', 'assignedTo',
+            'status', 'scannedBy', 'scannedAt', 'updatedAt', 'returnedAt', 'transferLog'
+          ])
+          && request.resource.data.code == code
+          && request.resource.data.colonia is string
+          && request.resource.data.zoneId is string
+          && request.resource.data.assignedTo is string
+          && request.resource.data.scannedBy is string
+          && request.resource.data.status in ['scanned', 'picked_up', 'returned', 'needs_review']
+          && request.resource.data.transferLog is list;
+
+        allow update: if isImmutablePackageIdentityUnchanged(resource.data, request.resource.data)
+          && (
+            isTransferUpdate(resource.data, request.resource.data)
+            || isReturnUpdate(resource.data, request.resource.data)
+            || isNeedsReviewResolution(resource.data, request.resource.data)
+          );
+
+        allow delete: if false;
+      }
+    }
+  }
+}

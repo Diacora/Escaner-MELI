@@ -1,0 +1,23 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.labelscanner'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.labelscanner"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  // Bundled Latin OCR model included directly in APK (100% offline on first launch)
+  implementation "com.google.mlkit:text-recognition:16.0.1"
+}
