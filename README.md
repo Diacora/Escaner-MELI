@@ -73,6 +73,8 @@ EscanerMeli/
 ├── .env.example                         # Required EXPO_PUBLIC_FIREBASE_* variable template
 ├── data/
 │   └── catalogo_colonias.json           # Seed neighborhood & postal code catalog
+├── docs/
+│   └── screenshots/                     # Device screenshots embedded in README.md
 ├── modules/
 │   └── label-scanner/                   # Custom native Expo module for 100% offline ML Kit OCR
 │       ├── expo-module.config.json
@@ -202,17 +204,21 @@ npx expo start --dev-client --tunnel
 
 ---
 
-## Screenshots / Demo
+## Screenshots
 
-> **Media placeholders** — replace with real device captures or a screen recording GIF before publishing.
+| Live Manager Dashboard (`Panel`) | Multi-Device QR Join (`QR de Sesión`) |
+| :---: | :---: |
+| <img src="./docs/screenshots/manager-dashboard.jpg" width="260" alt="Live Manager Dashboard showing real-time counters, expected target, and color-coded colonia zones" /> | <img src="./docs/screenshots/session-qr.jpg" width="260" alt="Session QR modal for joining operators to an active session" /> |
+| Live counters (`Escaneados`, `Activos`, `Devueltos`, `Revisión`), expected target, `Online` status pill, color-coded `1 Zone = 1 Colonia` breakdown with `+ Agregar colonia`, driver assignment, and `Por Revisar` queue. | Leader-generated session QR modal (`SESSION-D6675D`) allowing operators on other devices to join the active sorting session in one scan. |
 
-| Live Scanner (`Sort` / `Return`) | Live Manager Dashboard (`Panel`) | Team Roster Drawer & History |
-| :---: | :---: | :---: |
-| `![Scanner View](./docs/screenshots/scanner.png)` | `![Manager Dashboard](./docs/screenshots/panel.png)` | `![Team Roster & History](./docs/screenshots/roster-history.png)` |
+| Live Team Roster Drawer (`Equipo en Sesión`) | Session History (`Historial de Sesiones`) |
+| :---: | :---: |
+| <img src="./docs/screenshots/team-roster-drawer.jpg" width="260" alt="Slide-in Team Roster Drawer showing active session members, role badges, and scan counts" /> | <img src="./docs/screenshots/session-history.jpg" width="260" alt="Session History tab displaying the last 30 sessions with status badges and package counts" /> |
+| Animated left-side drawer displaying active session participants, role badges (`Líder` / operator), and live per-operator package counts. | Browse the latest 30 sessions with open/closed status badges, timestamps, scanned vs. expected totals, returned counts, and drill-down package reassignment. |
 
 <!--
-Optional demo GIF:
-![EscanerMeli End-to-End Sorting Demo](./docs/demo.gif)
+Optional live scanner capture or demo GIF:
+![Live Scanner Demo](./docs/screenshots/scanner.gif)
 -->
 
 ---
