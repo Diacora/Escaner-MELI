@@ -1,22 +1,29 @@
 # EscanerMeli
 
-**Offline-first Android logistics classification app** built with React Native (Expo SDK 57), a custom Kotlin ML Kit OCR module, and Firebase Firestore for high-volume last-mile package sorting by neighborhood (*colonia*) and driver assignment.
+EscanerMeli is an Android app that helps a delivery team sort Mercado Libre packages by neighborhood and driver.
 
-Designed for last-mile delivery depots operating under unreliable warehouse connectivity, EscanerMeli combines instant 1D barcode scanning with on-demand, 100% offline label OCR, spatial sender-noise filtering, privacy-by-design data handling, and real-time multi-operator session coordination.
-
----
+It scans the barcode, reads the shipping label with offline OCR, and tells the operator where the package belongs. It works without internet, prevents duplicate scans, and syncs the team session through Firestore when the connection returns.
 
 ## Why I built it
 
-I built Escaner Meli for a Mercado Libre delivery agency in Reynosa that handles around 300 packages per day with a small team of drivers. The daily problem was sorting packages by neighborhood and driver quickly, even with weak connectivity.
+I built it for a Mercado Libre delivery agency in Reynosa that handles around 300 packages per day. Sorting by hand is slow, and the warehouse connection is not always reliable.
 
-The app scans package labels offline, extracts the delivery area, prevents duplicate scans, and syncs team sessions through Firestore when connection is available. I designed it to avoid storing personal data such as names, phone numbers, or full addresses.
+The app does not store names, phone numbers, or full addresses. It only saves the logistics data needed to sort and track each package.
 
-## Current limitations
+## What it does
 
-This is an internal pilot. The current Firestore rules are intentionally simple for pilot use and do not yet include per-agency authentication. Before production use with real operational data, the next step is Firebase Auth with per-agency rules.
+- Scans barcodes and shipping labels offline
+- Detects the delivery neighborhood and assigned driver
+- Warns when a package was already scanned
+- Lets the team join one session with a QR code
+- Saves scans locally and syncs them later
+- Shows live counts, history, and packages that need review
 
-I used AI coding tools during development, but I directed the product decisions, tested the scanner with real package labels, reviewed the generated code, and fixed the behavior based on field use.
+## Current status
+
+This is an internal pilot. The next security step is Firebase Auth with access limited to each agency.
+
+I used AI coding tools during development. I directed the product decisions, tested the scanner with real package labels, reviewed the code, and fixed the behavior based on field use.
 
 ## Core Architecture & Engineering Highlights
 
