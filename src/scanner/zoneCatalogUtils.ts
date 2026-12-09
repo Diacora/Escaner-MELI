@@ -150,8 +150,8 @@ export function buildNewDynamicZone({
   }
 
   const cleanCp = postalCode?.trim() || null;
-  if (cleanCp && !/^\d{5}$/.test(cleanCp)) {
-    throw new Error('El Código Postal debe tener 5 dígitos.');
+  if (cleanCp && !/^(?:0[1-9]\d{3}|[1-9]\d{4})$/.test(cleanCp)) {
+    throw new Error('El Código Postal debe ser un CP válido de 5 dígitos (01000–99999).');
   }
 
   const duplicateZoneId = findDuplicateColoniaZone(displayName, existingZones);

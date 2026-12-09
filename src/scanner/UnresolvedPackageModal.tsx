@@ -20,6 +20,7 @@ interface UnresolvedPackageModalProps {
   visible: boolean;
   parsedLabel: ParsedMeliLabel | null;
   zones: DynamicZoneEntry[];
+  queueCount?: number;
   onRetryScan: () => void;
   onSelectZone: (zone: DynamicZoneEntry) => void;
   onSendToNeedsReview: () => void;
@@ -30,6 +31,7 @@ export default function UnresolvedPackageModal({
   visible,
   parsedLabel,
   zones,
+  queueCount = 0,
   onRetryScan,
   onSelectZone,
   onSendToNeedsReview,
@@ -71,7 +73,14 @@ export default function UnresolvedPackageModal({
     <Modal visible={visible} transparent animationType="slide" onRequestClose={() => handleCloseAction(onCancel)}>
       <View style={styles.overlay}>
         <View style={styles.card}>
-          <Text style={styles.title}>Asignar Zona / Colonia</Text>
+          <View style={styles.titleRow}>
+            <Text style={styles.title}>Asignar Zona / Colonia</Text>
+            {queueCount > 1 ? (
+              <View style={styles.queueBadge}>
+                <Text style={styles.queueBadgeText}>{queueCount} pendientes</Text>
+              </View>
+            ) : null}
+          </View>
 
           {/* Tracking ID with last 5 digits highlighted matching physical MELI labels */}
           <View style={styles.trackingBox}>
@@ -188,11 +197,30 @@ const styles = StyleSheet.create({
     maxHeight: '88%',
     elevation: 6,
   },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    gap: 8,
+  },
   title: {
     fontSize: 18,
     fontWeight: 'bold',
     color: COLORS.accent,
-    marginBottom: 10,
+  },
+  queueBadge: {
+    backgroundColor: COLORS.primary,
+    borderRadius: 12,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderWidth: 1,
+    borderColor: COLORS.accent,
+  },
+  queueBadgeText: {
+    fontSize: 11,
+    fontWeight: 'bold',
+    color: COLORS.accent,
   },
   trackingBox: {
     backgroundColor: COLORS.background,

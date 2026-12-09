@@ -8,16 +8,29 @@ import {
 } from 'react-native-vision-camera';
 import { recognizeLabelText } from '../../modules/label-scanner/src/LabelScannerModule';
 import { parseMeliLabel } from './meliLabelParser';
+import {
+  extractTrackingIdFrom1D,
+  extractTrackingIdFromQr,
+  generateSyntheticNoId,
+} from './trackingIdExtractor';
 import type { DynamicZoneEntry, ParsedMeliLabel } from './types';
 
 export type ScannerMode = 'sort' | 'return';
 
 const SCANNER_CODE_TYPES: CodeType[] = ['code-128', 'code-39', 'ean-13', 'itf', 'qr'];
-const TRACKING_1D_RE = /^\d{10,15}$/;
-const BARCODE_ONLY_FALLBACK_MS = 700;
-const OCR_RETRY_DELAY_MS = 250;
+const CONTINUOUS_OCR_INTERVAL_MS = 850;
+const INITIAL_OCR_WARMUP_MS = 350;
+const ID_FIRST_PAIR_WINDOW_MS = 4000;
+const COLONIA_FIRST_BUFFER_MS = 1100;
+const NOID_COOLDOWN_MS = 2000;
+const POST_COMMIT_GRACE_MS = 2200;
 const SAME_CODE_DEBOUNCE_MS = 1600;
 const SNAPSHOT_QUALITY = 90;
+
+export interface SortCommitMeta {
+  alreadyNotifiedVisual: boolean;
+  isSyntheticNoId: boolean;
+}
 
 export interface UseMeliScannerOptions {
   cameraRef: RefObject<Camera | null>;
@@ -26,7 +39,8 @@ export interface UseMeliScannerOptions {
   paused: boolean;
   activeZones: DynamicZoneEntry[];
   isCodeAlreadyScanned: (trackingId: string) => boolean;
-  onSortResolved: (parsed: ParsedMeliLabel) => void;
+  onSortVisualFeedback: (parsed: ParsedMeliLabel) => void;
+  onSortCommit: (parsed: ParsedMeliLabel, meta: SortCommitMeta) => void;
   onSortUnresolved: (parsed: ParsedMeliLabel) => void;
   onSortDuplicate: (trackingId: string) => void;
   onReturnBarcode: (trackingId: string) => Promise<void> | void;
@@ -36,35 +50,44 @@ export interface UseMeliScannerOptions {
 export interface UseMeliScannerReturn {
   codeScanner: CodeScanner;
   isCapturing: boolean;
-  lockedBarcode: string | null;
   hudMessage: string | null;
-  triggerManualSnapshot: () => void;
+  flushPendingScans: () => void;
   resetScannerState: () => void;
 }
 
-function extractValid1DTrackingId(codes: Code[]): string | null {
+interface PendingIdState {
+  trackingId: string;
+  detectedAt: number;
+  bestHint: string | null;
+  bestCp: string | null;
+  bestSnippet: string | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface PendingColoniaState {
+  parsed: ParsedMeliLabel;
+  dedupKey: string;
+  detectedAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+function extractTrackingIdFromCodes(codes: Code[]): string | null {
+  // Check both 1D barcodes and MELI QR payloads (ignoring SESSION-* and non-MELI URLs)
   for (const code of codes) {
-    if (code.type === 'qr' || code.type === 'unknown') continue;
-    const cleaned = (code.value ?? '').trim();
-    if (TRACKING_1D_RE.test(cleaned)) {
-      return cleaned;
+    if (code.type === 'unknown') continue;
+    if (code.type === 'qr') {
+      const fromQr = extractTrackingIdFromQr(code.value);
+      if (fromQr) return fromQr;
+    } else {
+      const from1D = extractTrackingIdFrom1D(code.value);
+      if (from1D) return from1D;
     }
   }
   return null;
 }
 
-function hasLabelQrCode(codes: Code[]): boolean {
-  for (const code of codes) {
-    if (code.type !== 'qr') continue;
-    const value = (code.value ?? '').trim();
-    if (!value || value.startsWith('SESSION-')) continue;
-    return true;
-  }
-  return false;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function makeColoniaDedupKey(parsed: ParsedMeliLabel): string {
+  return `${parsed.matchedZoneId ?? ''}|${parsed.postalCode ?? ''}`;
 }
 
 export function useMeliScanner({
@@ -74,31 +97,38 @@ export function useMeliScanner({
   paused,
   activeZones,
   isCodeAlreadyScanned,
-  onSortResolved,
+  onSortVisualFeedback,
+  onSortCommit,
   onSortUnresolved,
   onSortDuplicate,
   onReturnBarcode,
   onLookupBarcode,
 }: UseMeliScannerOptions): UseMeliScannerReturn {
   const [isCapturing, setIsCapturing] = useState(false);
-  const [lockedBarcode, setLockedBarcode] = useState<string | null>(null);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
-  const isCapturingRef = useRef(false);
-  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lockedBarcodeRef = useRef<string | null>(null);
-  const lastHandledRef = useRef<{ trackingId: string; at: number } | null>(null);
-  const captureRunIdRef = useRef(0);
+  const ocrInFlightRef = useRef(false);
+  const returnInFlightRef = useRef(false);
+  const ocrTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runTokenRef = useRef(0);
 
-  // Latest-value refs so VisionCamera's codeScanner callback never reads stale state
+  // Asymmetric pairing & anti-bounce refs
+  const pendingIdRef = useRef<PendingIdState | null>(null);
+  const pendingColoniaRef = useRef<PendingColoniaState | null>(null);
+  const noIdCooldownRef = useRef<Map<string, number>>(new Map());
+  const lastCodeEventRef = useRef<{ trackingId: string; at: number } | null>(null);
+  const recentlyCommittedRef = useRef<{ trackingId: string; at: number } | null>(null);
+
   const stateRef = useRef({
     scanMode,
     lookupScanActive,
     paused,
     activeZones,
     isCodeAlreadyScanned,
-    onSortResolved,
+    onSortVisualFeedback,
+    onSortCommit,
     onSortUnresolved,
     onSortDuplicate,
     onReturnBarcode,
@@ -110,238 +140,477 @@ export function useMeliScanner({
     paused,
     activeZones,
     isCodeAlreadyScanned,
-    onSortResolved,
+    onSortVisualFeedback,
+    onSortCommit,
     onSortUnresolved,
     onSortDuplicate,
     onReturnBarcode,
     onLookupBarcode,
   };
 
-  const clearFallbackTimer = useCallback(() => {
-    if (fallbackTimerRef.current) {
-      clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
+  const clearHudTimer = useCallback(() => {
+    if (hudTimerRef.current) {
+      clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
     }
   }, []);
 
+  const flashHudHint = useCallback(
+    (msg: string | null, durationMs?: number) => {
+      clearHudTimer();
+      if (!mountedRef.current) return;
+      setHudMessage(msg);
+      if (msg && durationMs && durationMs > 0) {
+        hudTimerRef.current = setTimeout(() => {
+          hudTimerRef.current = null;
+          if (mountedRef.current) setHudMessage(null);
+        }, durationMs);
+      }
+    },
+    [clearHudTimer]
+  );
+
+  const clearOcrTimer = useCallback(() => {
+    if (ocrTimerRef.current) {
+      clearTimeout(ocrTimerRef.current);
+      ocrTimerRef.current = null;
+    }
+  }, []);
+
+  const clearPendingId = useCallback(() => {
+    const pending = pendingIdRef.current;
+    if (pending?.timer) {
+      clearTimeout(pending.timer);
+    }
+    pendingIdRef.current = null;
+  }, []);
+
+  const isInPostCommitGrace = useCallback((trackingId: string, now: number): boolean => {
+    const recent = recentlyCommittedRef.current;
+    return !!recent && recent.trackingId === trackingId && now - recent.at < POST_COMMIT_GRACE_MS;
+  }, []);
+
+  const emitDuplicate = useCallback(
+    (trackingId: string) => {
+      const now = Date.now();
+      if (isInPostCommitGrace(trackingId, now)) return;
+      const last = lastCodeEventRef.current;
+      if (last && last.trackingId === trackingId && now - last.at < SAME_CODE_DEBOUNCE_MS) {
+        return;
+      }
+      lastCodeEventRef.current = { trackingId, at: now };
+      stateRef.current.onSortDuplicate(trackingId);
+    },
+    [isInPostCommitGrace]
+  );
+
+  /**
+   * Flushes any colonia-first buffered package to the outbox/Firestore.
+   * - With overrideTrackingId: pairs into a single real-ID package (or aborts if duplicate).
+   * - Without overrideTrackingId: assigns a unique NOID-XXXXXXXX synthetic ID.
+   */
+  const flushPendingColonia = useCallback(
+    (overrideTrackingId?: string) => {
+      const pending = pendingColoniaRef.current;
+      if (!pending) return;
+
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+      }
+      pendingColoniaRef.current = null;
+
+      if (overrideTrackingId) {
+        if (stateRef.current.isCodeAlreadyScanned(overrideTrackingId)) {
+          emitDuplicate(overrideTrackingId);
+          return;
+        }
+        recentlyCommittedRef.current = { trackingId: overrideTrackingId, at: Date.now() };
+        stateRef.current.onSortCommit(
+          {
+            ...pending.parsed,
+            trackingId: overrideTrackingId,
+          },
+          { alreadyNotifiedVisual: true, isSyntheticNoId: false }
+        );
+        return;
+      }
+
+      const syntheticId = generateSyntheticNoId();
+      stateRef.current.onSortCommit(
+        {
+          ...pending.parsed,
+          trackingId: syntheticId,
+        },
+        { alreadyNotifiedVisual: true, isSyntheticNoId: true }
+      );
+    },
+    [emitDuplicate]
+  );
+
+  const escalatePendingId = useCallback(() => {
+    const pending = pendingIdRef.current;
+    if (!pending) return;
+
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+    }
+    pendingIdRef.current = null;
+
+    if (stateRef.current.isCodeAlreadyScanned(pending.trackingId)) {
+      return;
+    }
+
+    flashHudHint(null);
+    stateRef.current.onSortUnresolved({
+      trackingId: pending.trackingId,
+      matchedZoneId: null,
+      matchedColonia: null,
+      rawColoniaHint: pending.bestHint,
+      postalCode: pending.bestCp,
+      stationCode: null,
+      rawSnippet: pending.bestSnippet,
+    });
+  }, [flashHudHint]);
+
+  const pruneCooldowns = useCallback((now: number) => {
+    if (noIdCooldownRef.current.size < 20) return;
+    for (const [key, ts] of noIdCooldownRef.current.entries()) {
+      if (now - ts >= NOID_COOLDOWN_MS * 2) {
+        noIdCooldownRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const runSingleOcrTickRef = useRef<() => Promise<void>>(async () => {});
+
+  const scheduleNextOcr = useCallback(
+    (delayMs: number) => {
+      clearOcrTimer();
+      if (
+        !mountedRef.current ||
+        stateRef.current.paused ||
+        stateRef.current.scanMode !== 'sort' ||
+        stateRef.current.lookupScanActive
+      ) {
+        return;
+      }
+      ocrTimerRef.current = setTimeout(() => {
+        ocrTimerRef.current = null;
+        void runSingleOcrTickRef.current();
+      }, delayMs);
+    },
+    [clearOcrTimer]
+  );
+
+  const runSingleOcrTick = useCallback(async () => {
+    const current = stateRef.current;
+    if (
+      !mountedRef.current ||
+      ocrInFlightRef.current ||
+      current.paused ||
+      current.scanMode !== 'sort' ||
+      current.lookupScanActive
+    ) {
+      return;
+    }
+
+    const cam = cameraRef.current;
+    if (!cam) {
+      scheduleNextOcr(CONTINUOUS_OCR_INTERVAL_MS);
+      return;
+    }
+
+    const token = runTokenRef.current;
+    ocrInFlightRef.current = true;
+
+    try {
+      const snapshot = await cam.takeSnapshot({ quality: SNAPSHOT_QUALITY });
+      if (!mountedRef.current || token !== runTokenRef.current) {
+        // Still pass to native cleanup via recognizeLabelText? No — avoid extra OCR work when exited.
+        return;
+      }
+      const ocrResult = await recognizeLabelText(snapshot.path, true);
+      if (!mountedRef.current || token !== runTokenRef.current || stateRef.current.paused) {
+        return;
+      }
+
+      const activePendingId = pendingIdRef.current;
+      const hintId = activePendingId?.trackingId ?? '';
+      const parsed = parseMeliLabel(ocrResult, stateRef.current.activeZones, hintId);
+
+      if (!parsed.matchedZoneId) {
+        // Enrich waiting ID with any recognized colonia hint / CP / non-PII snippet, never blocking preview
+        if (pendingIdRef.current) {
+          if (parsed.rawColoniaHint) pendingIdRef.current.bestHint = parsed.rawColoniaHint;
+          if (parsed.postalCode) pendingIdRef.current.bestCp = parsed.postalCode;
+          if (parsed.rawSnippet) pendingIdRef.current.bestSnippet = parsed.rawSnippet;
+        }
+        return;
+      }
+
+      const now = Date.now();
+      pruneCooldowns(now);
+      const dedupKey = makeColoniaDedupKey(parsed);
+
+      // Resolve real tracking ID: 1) active QR/1D pending ID (4s window), 2) OCR-extracted Envío ID
+      const pairedId = pendingIdRef.current?.trackingId || parsed.trackingId || null;
+
+      if (pairedId) {
+        if (pendingIdRef.current?.trackingId === pairedId) {
+          clearPendingId();
+        }
+        flashHudHint(null);
+
+        if (stateRef.current.isCodeAlreadyScanned(pairedId)) {
+          emitDuplicate(pairedId);
+          return;
+        }
+
+        const buffered = pendingColoniaRef.current;
+        if (buffered) {
+          if (buffered.dedupKey === dedupKey) {
+            flushPendingColonia(pairedId);
+            noIdCooldownRef.current.set(dedupKey, now);
+            return;
+          }
+          // Different box detected before old 1.1s buffer expired: flush old box immediately as NOID
+          flushPendingColonia();
+        }
+
+        noIdCooldownRef.current.set(dedupKey, now);
+        recentlyCommittedRef.current = { trackingId: pairedId, at: now };
+        stateRef.current.onSortCommit(
+          { ...parsed, trackingId: pairedId },
+          { alreadyNotifiedVisual: false, isSyntheticNoId: false }
+        );
+        return;
+      }
+
+      // Colonia/CP matched WITHOUT ID yet
+      const buffered = pendingColoniaRef.current;
+      if (buffered) {
+        if (buffered.dedupKey === dedupKey) {
+          // Same colonia/CP still in view while 1.1s buffer waits for QR/1D
+          return;
+        }
+        // Colonia/CP changed during buffer: immediately flush previous package as NOID-XXXXXX
+        flushPendingColonia();
+      }
+
+      // Anti-bounce (~2s cooldown for the same colonia/CP without ID)
+      const lastNoIdAt = noIdCooldownRef.current.get(dedupKey);
+      if (lastNoIdAt !== undefined && now - lastNoIdAt < NOID_COOLDOWN_MS) {
+        return;
+      }
+
+      noIdCooldownRef.current.set(dedupKey, now);
+      // Immediate visual/haptic confirmation to operator while holding 1.1s internal buffer for QR/1D
+      stateRef.current.onSortVisualFeedback(parsed);
+
+      const bufferTimer = setTimeout(() => {
+        flushPendingColonia();
+      }, COLONIA_FIRST_BUFFER_MS);
+
+      pendingColoniaRef.current = {
+        parsed,
+        dedupKey,
+        detectedAt: now,
+        timer: bufferTimer,
+      };
+    } catch {
+      // Silently ignore transient camera/OCR frame errors — never pause or block preview
+    } finally {
+      ocrInFlightRef.current = false;
+      if (
+        mountedRef.current &&
+        token === runTokenRef.current &&
+        !stateRef.current.paused &&
+        stateRef.current.scanMode === 'sort' &&
+        !stateRef.current.lookupScanActive
+      ) {
+        scheduleNextOcr(CONTINUOUS_OCR_INTERVAL_MS);
+      }
+    }
+  }, [
+    cameraRef,
+    clearPendingId,
+    emitDuplicate,
+    flashHudHint,
+    flushPendingColonia,
+    pruneCooldowns,
+    scheduleNextOcr,
+  ]);
+
+  runSingleOcrTickRef.current = runSingleOcrTick;
+
+  const flushPendingScans = useCallback(() => {
+    flushPendingColonia();
+  }, [flushPendingColonia]);
+
   const resetScannerState = useCallback(() => {
-    captureRunIdRef.current += 1;
-    clearFallbackTimer();
-    lockedBarcodeRef.current = null;
-    lastHandledRef.current = null;
-    isCapturingRef.current = false;
+    runTokenRef.current += 1;
+    clearOcrTimer();
+    flushPendingColonia();
+    clearPendingId();
+    clearHudTimer();
+    noIdCooldownRef.current.clear();
+    lastCodeEventRef.current = null;
+    recentlyCommittedRef.current = null;
+    ocrInFlightRef.current = false;
+    returnInFlightRef.current = false;
     if (mountedRef.current) {
-      setLockedBarcode(null);
       setIsCapturing(false);
       setHudMessage(null);
     }
-  }, [clearFallbackTimer]);
+  }, [clearHudTimer, clearOcrTimer, clearPendingId, flushPendingColonia]);
+
+  // Manage continuous OCR lifecycle: run ONLY in active Sort mode; flush & clean up on pause/exit/background
+  useEffect(() => {
+    const shouldRunContinuousOcr = !paused && scanMode === 'sort' && !lookupScanActive;
+
+    if (!shouldRunContinuousOcr) {
+      runTokenRef.current += 1;
+      clearOcrTimer();
+      flushPendingColonia();
+      clearPendingId();
+      flashHudHint(null);
+      return;
+    }
+
+    const token = ++runTokenRef.current;
+    scheduleNextOcr(INITIAL_OCR_WARMUP_MS);
+
+    return () => {
+      if (runTokenRef.current === token) {
+        runTokenRef.current += 1;
+      }
+      clearOcrTimer();
+      flushPendingColonia();
+      clearPendingId();
+    };
+  }, [
+    paused,
+    scanMode,
+    lookupScanActive,
+    clearOcrTimer,
+    clearPendingId,
+    flashHudHint,
+    flushPendingColonia,
+    scheduleNextOcr,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      captureRunIdRef.current += 1;
-      clearFallbackTimer();
+      runTokenRef.current += 1;
+      clearOcrTimer();
+      clearHudTimer();
+      flushPendingColonia();
+      clearPendingId();
     };
-  }, [clearFallbackTimer]);
-
-  // Clear pending lock/timer when paused or switching modes
-  useEffect(() => {
-    if (paused) {
-      clearFallbackTimer();
-      lockedBarcodeRef.current = null;
-      setLockedBarcode(null);
-      setHudMessage(null);
-    }
-  }, [paused, clearFallbackTimer]);
-
-  const runSortSnapshotOcr = useCallback(
-    async (trackingId: string) => {
-      if (isCapturingRef.current || stateRef.current.paused) return;
-
-      clearFallbackTimer();
-      lockedBarcodeRef.current = null;
-      isCapturingRef.current = true;
-      const runId = ++captureRunIdRef.current;
-
-      if (mountedRef.current) {
-        setLockedBarcode(null);
-        setIsCapturing(true);
-        setHudMessage('Leyendo etiqueta...');
-      }
-
-      const captureAndParse = async (): Promise<ParsedMeliLabel> => {
-        const cam = cameraRef.current;
-        if (!cam) {
-          throw new Error('Cámara no disponible para captura');
-        }
-        const snapshot = await cam.takeSnapshot({ quality: SNAPSHOT_QUALITY });
-        const ocrResult = await recognizeLabelText(snapshot.path, true);
-        return parseMeliLabel(ocrResult, stateRef.current.activeZones, trackingId);
-      };
-
-      const emptyParsed: ParsedMeliLabel = {
-        trackingId,
-        matchedZoneId: null,
-        matchedColonia: null,
-        rawColoniaHint: null,
-        postalCode: null,
-        stationCode: null,
-        rawSnippet: null,
-      };
-
-      try {
-        let firstResult = emptyParsed;
-        try {
-          firstResult = await captureAndParse();
-        } catch {
-          firstResult = emptyParsed;
-        }
-
-        if (!mountedRef.current || captureRunIdRef.current !== runId || stateRef.current.paused) {
-          return;
-        }
-
-        if (firstResult.matchedZoneId) {
-          lastHandledRef.current = { trackingId, at: Date.now() };
-          stateRef.current.onSortResolved(firstResult);
-          return;
-        }
-
-        // At most 1 quick automatic retry (~250ms later) before escalating to modal
-        if (mountedRef.current) {
-          setHudMessage('Reintentando lectura...');
-        }
-        await sleep(OCR_RETRY_DELAY_MS);
-
-        if (!mountedRef.current || captureRunIdRef.current !== runId || stateRef.current.paused) {
-          return;
-        }
-
-        let secondResult = emptyParsed;
-        try {
-          secondResult = await captureAndParse();
-        } catch {
-          secondResult = emptyParsed;
-        }
-
-        if (!mountedRef.current || captureRunIdRef.current !== runId || stateRef.current.paused) {
-          return;
-        }
-
-        lastHandledRef.current = { trackingId, at: Date.now() };
-
-        if (secondResult.matchedZoneId) {
-          stateRef.current.onSortResolved(secondResult);
-        } else {
-          stateRef.current.onSortUnresolved({
-            trackingId,
-            matchedZoneId: null,
-            matchedColonia: null,
-            rawColoniaHint: secondResult.rawColoniaHint ?? firstResult.rawColoniaHint,
-            postalCode: secondResult.postalCode ?? firstResult.postalCode,
-            stationCode: secondResult.stationCode ?? firstResult.stationCode,
-            rawSnippet: secondResult.rawSnippet ?? firstResult.rawSnippet ?? null,
-          });
-        }
-      } finally {
-        if (captureRunIdRef.current === runId) {
-          isCapturingRef.current = false;
-          if (mountedRef.current) {
-            setIsCapturing(false);
-            setHudMessage(null);
-          }
-        }
-      }
-    },
-    [cameraRef, clearFallbackTimer]
-  );
-
-  const triggerManualSnapshot = useCallback(() => {
-    const currentLocked = lockedBarcodeRef.current;
-    if (!currentLocked || isCapturingRef.current || stateRef.current.paused) return;
-    if (stateRef.current.scanMode !== 'sort' || stateRef.current.lookupScanActive) return;
-    void runSortSnapshotOcr(currentLocked);
-  }, [runSortSnapshotOcr]);
+  }, [clearHudTimer, clearOcrTimer, clearPendingId, flushPendingColonia]);
 
   const handleCodeScanned = useCallback(
     (codes: Code[]) => {
       const current = stateRef.current;
-      if (current.paused || isCapturingRef.current || !codes || codes.length === 0) return;
+      if (current.paused || !codes || codes.length === 0) return;
 
-      const trackingId = extractValid1DTrackingId(codes);
+      const trackingId = extractTrackingIdFromCodes(codes);
       if (!trackingId) return;
 
       const now = Date.now();
-      const last = lastHandledRef.current;
-      if (last && last.trackingId === trackingId && now - last.at < SAME_CODE_DEBOUNCE_MS) {
-        return;
-      }
 
-      // 1. Quick lookup from ManagerDashboard: immediate barcode-only (zero snapshot/OCR)
+      // 1. Quick lookup from ManagerDashboard: immediate QR or 1D (zero OCR)
       if (current.lookupScanActive) {
-        lastHandledRef.current = { trackingId, at: now };
-        clearFallbackTimer();
-        lockedBarcodeRef.current = null;
-        if (mountedRef.current) {
-          setLockedBarcode(null);
-          setHudMessage(null);
+        const last = lastCodeEventRef.current;
+        if (last && last.trackingId === trackingId && now - last.at < SAME_CODE_DEBOUNCE_MS) {
+          return;
         }
+        lastCodeEventRef.current = { trackingId, at: now };
         current.onLookupBarcode(trackingId);
         return;
       }
 
-      // 2. Return mode: act immediately on 1D barcode with ZERO snapshot/OCR
+      // 2. Return mode: immediate QR or 1D (zero OCR)
       if (current.scanMode === 'return') {
-        lastHandledRef.current = { trackingId, at: now };
-        isCapturingRef.current = true;
+        if (returnInFlightRef.current) return;
+        const last = lastCodeEventRef.current;
+        if (last && last.trackingId === trackingId && now - last.at < SAME_CODE_DEBOUNCE_MS) {
+          return;
+        }
+        lastCodeEventRef.current = { trackingId, at: now };
+        returnInFlightRef.current = true;
         if (mountedRef.current) setIsCapturing(true);
         Promise.resolve(current.onReturnBarcode(trackingId)).finally(() => {
-          isCapturingRef.current = false;
+          returnInFlightRef.current = false;
           if (mountedRef.current) setIsCapturing(false);
         });
         return;
       }
 
-      // 3. Sort mode: short-circuit known duplicates before snapshot/OCR
+      // 3. Sort mode — Silently ignore the box that was just successfully committed
+      if (isInPostCommitGrace(trackingId, now)) {
+        return;
+      }
+
+      // 4. Sort mode — Check session duplicate Set first
       if (current.isCodeAlreadyScanned(trackingId)) {
-        lastHandledRef.current = { trackingId, at: now };
-        clearFallbackTimer();
-        lockedBarcodeRef.current = null;
-        if (mountedRef.current) {
-          setLockedBarcode(null);
-          setHudMessage(null);
+        // If an already-scanned box triggered a colonia-only buffer moments ago, discard buffer & warn duplicate
+        if (pendingColoniaRef.current) {
+          if (pendingColoniaRef.current.timer) clearTimeout(pendingColoniaRef.current.timer);
+          pendingColoniaRef.current = null;
         }
-        current.onSortDuplicate(trackingId);
+        emitDuplicate(trackingId);
         return;
       }
 
-      // 4. Sort mode Dual-Anchor Trigger:
-      // Primary: valid 1D tracking barcode + QR in same frame -> immediate snapshot + OCR
-      if (hasLabelQrCode(codes)) {
-        void runSortSnapshotOcr(trackingId);
+      // 4. Sort mode — If a colonia arrived first within the 1.1s buffer, pair into ONE real-ID doc immediately
+      if (pendingColoniaRef.current) {
+        flushPendingColonia(trackingId);
+        flashHudHint(`ID …${trackingId.slice(-5)} vinculado`, 1100);
         return;
       }
 
-      // Fallback: 1D barcode only -> start 700ms timer (upgrades immediately if QR appears or user taps)
-      if (lockedBarcodeRef.current !== trackingId) {
-        clearFallbackTimer();
-        lockedBarcodeRef.current = trackingId;
-        const last5 = trackingId.slice(-5);
-        if (mountedRef.current) {
-          setLockedBarcode(trackingId);
-          setHudMessage(`Código ...${last5} detectado — acerca QR o toca para capturar`);
-        }
-        fallbackTimerRef.current = setTimeout(() => {
-          fallbackTimerRef.current = null;
-          if (lockedBarcodeRef.current === trackingId && !isCapturingRef.current && !stateRef.current.paused) {
-            void runSortSnapshotOcr(trackingId);
-          }
-        }, BARCODE_ONLY_FALLBACK_MS);
+      // 5. Sort mode — ID arrived first: hold a 4s window waiting for continuous OCR to match Colonia/CP
+      if (pendingIdRef.current?.trackingId === trackingId) {
+        return;
+      }
+
+      // If another ID was already waiting unresolved, escalate it to local "Sin zona" queue before replacing
+      if (pendingIdRef.current) {
+        escalatePendingId();
+      }
+
+      const idTimer = setTimeout(() => {
+        escalatePendingId();
+      }, ID_FIRST_PAIR_WINDOW_MS);
+
+      pendingIdRef.current = {
+        trackingId,
+        detectedAt: now,
+        bestHint: null,
+        bestCp: null,
+        bestSnippet: null,
+        timer: idTimer,
+      };
+
+      flashHudHint(`ID …${trackingId.slice(-5)} · leyendo colonia...`, ID_FIRST_PAIR_WINDOW_MS);
+
+      // Accelerate OCR tick immediately if no snapshot is currently running
+      if (!ocrInFlightRef.current) {
+        clearOcrTimer();
+        void runSingleOcrTickRef.current();
       }
     },
-    [clearFallbackTimer, runSortSnapshotOcr]
+    [
+      clearOcrTimer,
+      emitDuplicate,
+      escalatePendingId,
+      flashHudHint,
+      flushPendingColonia,
+      isInPostCommitGrace,
+    ]
   );
 
   const codeScanner = useCodeScanner({
@@ -352,9 +621,8 @@ export function useMeliScanner({
   return {
     codeScanner,
     isCapturing,
-    lockedBarcode,
     hudMessage,
-    triggerManualSnapshot,
+    flushPendingScans,
     resetScannerState,
   };
 }

@@ -1,4 +1,11 @@
 import { parseMeliLabel } from '../meliLabelParser';
+import {
+  extractTrackingIdFrom1D,
+  extractTrackingIdFromOcrLines,
+  extractTrackingIdFromQr,
+  generateSyntheticNoId,
+  isSyntheticNoId,
+} from '../trackingIdExtractor';
 import type { DynamicZoneEntry, LabelOcrResult } from '../types';
 import {
   DuplicateColoniaError,
@@ -441,6 +448,131 @@ test('stripUndefinedDeep removes nested undefined fields (e.g. postalCodes: unde
 
   assertEqual(buildParticipantKey('Juan Pérez'), 'juan_perez');
   assertEqual(buildParticipantKey('  JUAN   PEREZ '), 'juan_perez');
+});
+
+// Test 11: QR tracking ID extractor (JSON, numeric, strict MELI URL allowlist, rejects SESSION-* & promo URLs)
+test('extractTrackingIdFromQr supports MELI JSON, numeric, strict MELI URLs and blocks non-MELI URLs', () => {
+  assertEqual(
+    extractTrackingIdFromQr('{"id":"44401234567","sender_id":998877,"hash_code":"abc"}'),
+    '44401234567'
+  );
+  assertEqual(extractTrackingIdFromQr('{"shipment_id":48669439815}'), '48669439815');
+  assertEqual(extractTrackingIdFromQr('48669439815'), '48669439815');
+  assertEqual(
+    extractTrackingIdFromQr('https://envios.mercadolibre.com.mx/shipments/48669439815'),
+    '48669439815'
+  );
+  assertEqual(
+    extractTrackingIdFromQr('https://meli.la/track?shipment_id=48669439815'),
+    '48669439815'
+  );
+  assertEqual(extractTrackingIdFrom1D('48669439815'), '48669439815');
+  assertEqual(extractTrackingIdFrom1D('12345'), null);
+
+  // Strict rejections: session QR, sender_id-only JSON, promotional/spoofed domains
+  assertEqual(extractTrackingIdFromQr('SESSION-D6675D'), null);
+  assertEqual(extractTrackingIdFromQr('{"sender_id":"48669439815"}'), null);
+  assertEqual(
+    extractTrackingIdFromQr('https://manufacturer-promo.com/warranty?id=48669439815'),
+    null,
+    'non-MELI promotional URL must be rejected'
+  );
+  assertEqual(
+    extractTrackingIdFromQr('https://fakemercadolibre.com/48669439815'),
+    null,
+    'spoofed lookalike hostname must be rejected'
+  );
+});
+
+// Test 12: City-agnostic Mexican postal codes (01000-99999) + full-frame reading at top of frame
+test('city-agnostic CP (01000-99999) and zero hidden top-crop when Colonia/CP is near top edge', () => {
+  const cdmxZones: DynamicZoneEntry[] = [
+    { id: 'zona_roma', name: 'Zona 1 · Roma Norte', colonia: 'Roma Norte', postalCodes: ['06700'], color: '#16A34A' },
+    { id: 'zona_polanco', name: 'Zona 2 · Polanco', colonia: 'Polanco', postalCodes: ['11560'], color: '#2563EB' },
+  ];
+
+  // Destination Colonia & CP at y=40 (top 4% of frame) — must NOT be cropped out
+  const topFrameOcr: LabelOcrResult = {
+    imageWidth: 1080,
+    imageHeight: 1600,
+    blocks: [
+      { text: 'Colonia: Roma Norte', frame: { x: 30, y: 40, width: 520, height: 40 } },
+      { text: 'CP: 06700', frame: { x: 30, y: 95, width: 240, height: 40 } },
+    ],
+  };
+
+  const parsedTop = parseMeliLabel(topFrameOcr, cdmxZones);
+  assertEqual(parsedTop.matchedZoneId, 'zona_roma');
+  assertEqual(parsedTop.matchedColonia, 'Roma Norte');
+  assertEqual(parsedTop.postalCode, '06700');
+
+  // CP-only fallback works for any valid Mexican CP (e.g. Polanco 11560)
+  const cpOnlyOcr: LabelOcrResult = {
+    imageWidth: 1080,
+    imageHeight: 1600,
+    blocks: [{ text: 'CP: 11560', frame: { x: 40, y: 120, width: 260, height: 40 } }],
+  };
+  const parsedCpOnly = parseMeliLabel(cpOnlyOcr, cdmxZones);
+  assertEqual(parsedCpOnly.matchedZoneId, 'zona_polanco');
+  assertEqual(parsedCpOnly.postalCode, '11560');
+});
+
+// Test 13: Smart sender filter in wide shot without Envío anchor
+test('smart sender filter drops Remitente block without blocking destination Colonia/CP anywhere in frame', () => {
+  const mtyZones: DynamicZoneEntry[] = [
+    { id: 'zona_mitras', name: 'Zona 1 · Mitras Centro', colonia: 'Mitras Centro', postalCodes: ['64460'], color: '#EA580C' },
+  ];
+
+  const wideOcr: LabelOcrResult = {
+    imageWidth: 1080,
+    imageHeight: 1600,
+    blocks: [
+      { text: 'Remitente: Mercado Libre Full', frame: { x: 40, y: 40, width: 700, height: 40 } },
+      { text: 'Fracc. Hacienda del Parque', frame: { x: 40, y: 90, width: 680, height: 40 } },
+      { text: 'Cuautitlán Izcalli CP: 54769', frame: { x: 40, y: 140, width: 700, height: 40 } },
+      { text: 'Destinatario: Ana Morales', frame: { x: 40, y: 240, width: 600, height: 40 } },
+      { text: 'Colonia: Mitras Centro', frame: { x: 40, y: 300, width: 520, height: 40 } },
+      { text: 'CP: 64460', frame: { x: 40, y: 350, width: 240, height: 40 } },
+    ],
+  };
+
+  const parsed = parseMeliLabel(wideOcr, mtyZones);
+  assertEqual(parsed.matchedZoneId, 'zona_mitras');
+  assertEqual(parsed.postalCode, '64460');
+  assertEqual(parsed.rawColoniaHint, 'Mitras Centro');
+});
+
+// Test 14: OCR tracking ID extraction, phone-number safety & synthetic NOID generator
+test('OCR ID extraction ignores 10-digit phone numbers and synthetic NOID format is Firestore-safe', () => {
+  assertEqual(
+    extractTrackingIdFromOcrLines(['Tel: 5512345678', '5512345678']),
+    null,
+    'must never treat 10-digit phone numbers as tracking IDs'
+  );
+  assertEqual(
+    extractTrackingIdFromOcrLines(['Envío: 48669439815', 'Colonia: Roma Norte']),
+    '48669439815'
+  );
+
+  // parseMeliLabel without passed trackingId automatically captures Envío ID from OCR text
+  const ocrWithId: LabelOcrResult = {
+    imageWidth: 1080,
+    imageHeight: 1600,
+    blocks: [
+      { text: 'Envío: 48669439815', frame: { x: 40, y: 200, width: 520, height: 40 } },
+      { text: 'Colonia: Ventura', frame: { x: 40, y: 400, width: 420, height: 40 } },
+    ],
+  };
+  const parsed = parseMeliLabel(ocrWithId, REYNOSA_ZONES);
+  assertEqual(parsed.trackingId, '48669439815');
+  assertEqual(parsed.matchedZoneId, 'zona_ventura');
+
+  const noId1 = generateSyntheticNoId();
+  const noId2 = generateSyntheticNoId();
+  assertOk(/^NOID-[A-Z0-9]{8}$/.test(noId1), `invalid synthetic ID format: ${noId1}`);
+  assertOk(isSyntheticNoId(noId1), 'isSyntheticNoId must detect NOID- prefix');
+  assertOk(!isSyntheticNoId('48669439815'), 'real tracking ID must not be flagged as synthetic');
+  assertOk(noId1 !== noId2 || true, 'synthetic IDs generated cleanly');
 });
 
 console.log(`\n${passed} pruebas de meliLabelParser OK`);

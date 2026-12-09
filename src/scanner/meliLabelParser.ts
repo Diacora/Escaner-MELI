@@ -4,6 +4,7 @@ import {
   cleanColonia,
   type CatalogEntry,
 } from '../../utils/coloniaNormalizer';
+import { extractTrackingIdFromOcrLines } from './trackingIdExtractor';
 import type { DynamicZoneEntry, LabelOcrResult, ParsedMeliLabel } from './types';
 
 interface PositionedLine {
@@ -16,12 +17,12 @@ interface PositionedLine {
   bottomY: number;
 }
 
-const DEFAULT_ORIGIN_CUTOFF_RATIO = 0.38;
-const MAX_ANCHOR_Y_RATIO = 0.75;
-
+const MAX_ANCHOR_Y_RATIO = 0.78;
 const ENVIO_ANCHOR_RE = /\bENV[IÍ1]O\b/i;
 
-// Sender / origin regions and common MELI fulfillment hubs in Estado de México
+// Sender / origin regions and common fulfillment hubs (always ignored)
+const SENDER_START_RE = /\b(?:REMITENTE|ORIGEN|DE\s*:)\b/i;
+const SENDER_END_RE = /\b(?:DESTINATARIO|DOMICILIO|DIRECCI[OÓ]N|COLONIA|C\s*\.?\s*P\b|VENTA|ENV[IÍ1]O)\b/i;
 const SENDER_NOISE_RE =
   /\b(REMITENTE|ORIGEN|CUAUTITL[AÁ]N|IZCALLI|MX[\s-]*MEX|54769|TULTITL[AÁ]N|TEPOTZOTL[AÁ]N|PARQUE\s+INDUSTRIAL|SAN\s+MART[IÍ]N\s+OBISPO)\b/i;
 
@@ -39,19 +40,19 @@ const COLONIA_EXPLICIT_RE = /(?:^|[\s,;])C[O0]L[O0]N[I1L]A(?![A-Z])\s*[:.;]?\s*(
 const COLONIA_ABBR_RE =
   /(?:^|[\s,;])(?:COL|FRACCIONAMIENTO|FRACC|FRAC|BARRIO)(?=[\s.:]|$)\s*[.:]?\s*:?\s*(.*)$/i;
 
-// Trailing stop markers after colonia name
+// Trailing stop markers after colonia name (city-agnostic)
 const COLONIA_TRAILING_STOP_RE =
-  /\s*(?:[,;]|\bC\s*\.?\s*P\b|\bCP\b|\b[O0]P\s*:|\bC[OÓ]DIGO\s+POSTAL\b|\bMUNICIPIO\b|\bMPIO\b|\bCIUDAD\b|\bREYNOSA\b|\bTAMAULIPAS\b|\bTAMPS\b|\bREFERENCIA\b|\bDOMICILIO\b|\b88\d{3}\b|\b\d{5}\b).*$/i;
+  /\s*(?:[,;]|\bC\s*\.?\s*P\b|\bCP\b|\b[O0]P\s*:|\bC[OÓ]DIGO\s+POSTAL\b|\bMUNICIPIO\b|\bMPIO\b|\bALCALD[IÍ]A\b|\bCIUDAD\b|\bESTADO\b|\bREFERENCIA\b|\bDOMICILIO\b|\b\d{5}\b).*$/i;
 
-// Destination CP patterns (Reynosa postal codes start with 88xxx)
+// City-agnostic Mexican 5-digit postal code patterns (01000–99999)
 const CP_LABELED_RE =
   /(?:^|[^A-Z0-9])(?:C\s*\.?\s*P\s*\.?\s*:?|[O0]\s*\.?\s*P\s*\.?\s*:)\s*([0-9OBSIL]{5})(?![0-9])/i;
-const REYNOSA_CP_RE = /^88\d{3}$/;
-const REYNOSA_CP_STANDALONE_RE = /(?:^|[^0-9])(88\d{3})(?![0-9])/;
+const MEXICO_CP_RE = /^(?:0[1-9]\d{3}|[1-9]\d{4})$/;
+const MEXICO_CP_STANDALONE_RE = /(?:^|[^0-9])(0[1-9]\d{3}|[1-9]\d{4})(?![0-9])/;
 const CP_DIGIT_FIX: Record<string, string> = { O: '0', B: '8', S: '5', I: '1', L: '1' };
 
-// MELI station routing codes (e.g. SRX1, SRX1_SO)
-const STATION_CODE_RE = /\b(SRX\d(?:_[A-Z0-9]{1,4})?)\b/i;
+// Generic MELI station routing codes (e.g. SRX1, SMX3_NO)
+const STATION_CODE_RE = /\b(S[A-Z]{2}\d(?:_[A-Z0-9]{1,4})?)\b/i;
 
 const ZONE_PREFIX_RE = /^zona\s*\d+\s*[·\-:|]\s*/i;
 
@@ -109,11 +110,16 @@ function extractStationCode(lines: PositionedLine[]): string | null {
   return best;
 }
 
-function resolveSpatialCutoffY(
+/**
+ * Finds the Y coordinate of an explicit Envío/tracking-ID anchor when visible.
+ * Returns null if no anchor is visible — never applies a blind top-crop so full
+ * wide-angle frames can read destination Colonia/CP at any vertical position.
+ */
+function findExplicitAnchorCutoffY(
   lines: PositionedLine[],
   imageHeight: number,
   trackingId: string
-): number {
+): number | null {
   const cleanTracking = trackingId.replace(/\D/g, '');
   let anchorCutoff: number | null = null;
 
@@ -122,7 +128,7 @@ function resolveSpatialCutoffY(
 
     const isEnvioLine = ENVIO_ANCHOR_RE.test(line.text);
     const hasTracking =
-      cleanTracking.length >= 8 && line.text.replace(/\s+/g, '').includes(cleanTracking);
+      cleanTracking.length >= 10 && line.text.replace(/\s+/g, '').includes(cleanTracking);
 
     if (isEnvioLine || hasTracking) {
       const candidateY = line.height > 0 ? line.centerY : line.y + 1;
@@ -132,32 +138,39 @@ function resolveSpatialCutoffY(
     }
   }
 
-  if (anchorCutoff !== null) return anchorCutoff;
-  return imageHeight > 0 ? imageHeight * DEFAULT_ORIGIN_CUTOFF_RATIO : 0;
+  return anchorCutoff;
 }
 
+/**
+ * Smart sender filter:
+ * - If an explicit Envío/tracking anchor exists, drops sender lines positioned above it.
+ * - Otherwise inspects the FULL frame (zero hidden crop) while stripping only lines
+ *   belonging to a Remitente/Origen block, known sender noise, or Referencia: notes.
+ */
 function filterDestinationLines(
   allLines: PositionedLine[],
   imageHeight: number,
   trackingId: string
 ): PositionedLine[] {
-  const cutoffY = resolveSpatialCutoffY(allLines, imageHeight, trackingId);
+  const anchorCutoffY = findExplicitAnchorCutoffY(allLines, imageHeight, trackingId);
   const filtered: PositionedLine[] = [];
   let inReferenceSection = false;
   let inSenderSection = false;
 
   for (const line of allLines) {
-    if (line.y < cutoffY) continue;
+    if (anchorCutoffY !== null && line.y < anchorCutoffY) continue;
 
-    // Reset sender section if we hit explicit destination markers
-    if (/^\s*(?:DESTINATARIO|DOMICILIO|COLONIA|C\s*\.?\s*P)/i.test(line.text)) {
+    // Reset sender section as soon as an explicit destination marker appears
+    if (SENDER_END_RE.test(line.text) && !SENDER_START_RE.test(line.text)) {
       inSenderSection = false;
     }
 
+    if (SENDER_START_RE.test(line.text)) {
+      inSenderSection = true;
+      continue;
+    }
+
     if (SENDER_NOISE_RE.test(line.text)) {
-      if (/\b(REMITENTE|ORIGEN)\b/i.test(line.text)) {
-        inSenderSection = true;
-      }
       continue;
     }
 
@@ -190,23 +203,33 @@ function fixCpToken(raw: string): string {
 }
 
 function extractDestinationPostalCode(lines: PositionedLine[]): string | null {
+  // 1. Prefer explicit CP: lines; if multiple exist in a wide shot, pick the bottom-most (destination)
+  let labeledBest: { cp: string; y: number } | null = null;
   for (const line of lines) {
     const labeled = line.text.match(CP_LABELED_RE);
-    if (labeled) {
-      const candidate = fixCpToken(labeled[1]);
-      if (REYNOSA_CP_RE.test(candidate)) return candidate;
+    if (!labeled) continue;
+    const candidate = fixCpToken(labeled[1]);
+    if (!MEXICO_CP_RE.test(candidate)) continue;
+    if (!labeledBest || line.y >= labeledBest.y) {
+      labeledBest = { cp: candidate, y: line.y };
     }
   }
+  if (labeledBest) return labeledBest.cp;
 
+  // 2. Standalone 5-digit Mexican CP on safe non-PII, non-street lines (prefer bottom-most)
+  let standaloneBest: { cp: string; y: number } | null = null;
   for (const line of lines) {
-    if (PII_LINE_RE.test(line.text)) continue;
-    const standalone = line.text.match(REYNOSA_CP_STANDALONE_RE);
-    if (standalone && REYNOSA_CP_RE.test(standalone[1])) {
-      return standalone[1];
+    if (PII_LINE_RE.test(line.text) || STREET_PATTERN_RE.test(line.text)) continue;
+    const standalone = line.text.match(MEXICO_CP_STANDALONE_RE);
+    if (!standalone) continue;
+    const candidate = standalone[1];
+    if (!MEXICO_CP_RE.test(candidate)) continue;
+    if (!standaloneBest || line.y >= standaloneBest.y) {
+      standaloneBest = { cp: candidate, y: line.y };
     }
   }
 
-  return null;
+  return standaloneBest?.cp ?? null;
 }
 
 function sanitizeColoniaHint(raw: string): string | null {
@@ -221,16 +244,21 @@ function sanitizeColoniaHint(raw: string): string | null {
   const lettersCount = trimmed.replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ]/g, '').length;
   if (lettersCount < 3 || trimmed.length > 50) return null;
   if (SENDER_NOISE_RE.test(trimmed)) return null;
-  if (/^(REYNOSA|TAMAULIPAS|MEXICO|M[EÉ]XICO|SIN\s+COLONIA)$/i.test(trimmed)) return null;
+  if (/^(MEXICO|M[EÉ]XICO|SIN\s+COLONIA)$/i.test(trimmed)) return null;
   return trimmed;
 }
 
 function extractRawColoniaHint(lines: PositionedLine[]): string | null {
+  let best: { hint: string; priority: number; y: number } | null = null;
+
   for (let i = 0; i < lines.length; i++) {
     const text = lines[i].text;
-    const match = text.match(COLONIA_EXPLICIT_RE) ?? text.match(COLONIA_ABBR_RE);
+    const explicitMatch = text.match(COLONIA_EXPLICIT_RE);
+    const abbrMatch = explicitMatch ? null : text.match(COLONIA_ABBR_RE);
+    const match = explicitMatch ?? abbrMatch;
     if (!match) continue;
 
+    const priority = explicitMatch ? 2 : 1;
     let candidate = (match[1] ?? '').trim();
 
     // Handle "Colonia:" alone on a line with the colonia name on the next line
@@ -247,10 +275,19 @@ function extractRawColoniaHint(lines: PositionedLine[]): string | null {
     }
 
     const sanitized = sanitizeColoniaHint(candidate);
-    if (sanitized) return sanitized;
+    if (!sanitized) continue;
+
+    // Prefer explicit "Colonia:" over abbreviated "Fracc./Col."; break ties toward bottom-most line (destination)
+    if (
+      !best ||
+      priority > best.priority ||
+      (priority === best.priority && lines[i].y >= best.y)
+    ) {
+      best = { hint: sanitized, priority, y: lines[i].y };
+    }
   }
 
-  return null;
+  return best?.hint ?? null;
 }
 
 function buildDynamicNormalizer(activeZones: DynamicZoneEntry[]): {
@@ -308,7 +345,6 @@ function buildSafeRawSnippet(destinationLines: PositionedLine[]): string | null 
     }
     if (STREET_PATTERN_RE.test(text)) continue;
     if (/\d{7,}/.test(text)) continue;
-    // Require at least 2 alphanumeric chars
     if (text.replace(/[^A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ]/g, '').length < 2) continue;
     fragments.push(text);
   }
@@ -321,20 +357,20 @@ function buildSafeRawSnippet(destinationLines: PositionedLine[]): string | null 
 }
 
 /**
- * Pure, deterministic parser for Mercado Libre Reynosa labels.
- * Strips origin/sender noise and PII; returns strictly logistics fields.
+ * Pure, deterministic, city-agnostic parser for Mercado Libre shipping labels.
+ * Strips origin/sender noise and PII; matches strictly against leader-configured activeZones.
  */
 export function parseMeliLabel(
   ocr: LabelOcrResult,
   activeZones: DynamicZoneEntry[],
-  trackingId: string
+  trackingId = ''
 ): ParsedMeliLabel {
-  const cleanTrackingId = trackingId.trim();
+  const inputTrackingId = trackingId.trim();
   const allLines = flattenOcrLines(ocr);
 
   if (allLines.length === 0) {
     return {
-      trackingId: cleanTrackingId,
+      trackingId: inputTrackingId,
       matchedZoneId: null,
       matchedColonia: null,
       rawColoniaHint: null,
@@ -344,14 +380,19 @@ export function parseMeliLabel(
     };
   }
 
+  const ocrTrackingId = inputTrackingId
+    ? null
+    : extractTrackingIdFromOcrLines(allLines.map((l) => l.text));
+  const resolvedTrackingId = inputTrackingId || ocrTrackingId || '';
+
   const stationCode = extractStationCode(allLines);
-  const destinationLines = filterDestinationLines(allLines, ocr.imageHeight || 0, cleanTrackingId);
+  const destinationLines = filterDestinationLines(allLines, ocr.imageHeight || 0, resolvedTrackingId);
   const postalCode = extractDestinationPostalCode(destinationLines);
   const rawColoniaHint = extractRawColoniaHint(destinationLines);
 
   if (activeZones.length === 0) {
     return {
-      trackingId: cleanTrackingId,
+      trackingId: resolvedTrackingId,
       matchedZoneId: null,
       matchedColonia: null,
       rawColoniaHint,
@@ -370,7 +411,7 @@ export function parseMeliLabel(
       const hit = zoneByOfficialKey.get(cleanColonia(normalized.colonia));
       if (hit) {
         return {
-          trackingId: cleanTrackingId,
+          trackingId: resolvedTrackingId,
           matchedZoneId: hit.zone.id,
           matchedColonia: hit.displayColonia,
           rawColoniaHint,
@@ -383,7 +424,7 @@ export function parseMeliLabel(
 
     // Explicit colonia was read but does not match any active zone — do NOT force-assign by CP
     return {
-      trackingId: cleanTrackingId,
+      trackingId: resolvedTrackingId,
       matchedZoneId: null,
       matchedColonia: null,
       rawColoniaHint,
@@ -395,11 +436,16 @@ export function parseMeliLabel(
 
   // 2. Secondary signal (when Colonia: prefix is missing/wrinkled): line match on non-PII lines
   const safeCandidateLines = destinationLines
-    .filter((line) => !PII_LINE_RE.test(line.text) && !CP_LABELED_RE.test(line.text))
+    .filter(
+      (line) =>
+        !PII_LINE_RE.test(line.text) &&
+        !STREET_PATTERN_RE.test(line.text) &&
+        !CP_LABELED_RE.test(line.text)
+    )
     .map((line) => line.text)
     .filter((text) => {
       const key = basicNormalize(text);
-      return key.length >= 3 && !/^(REYNOSA|TAMAULIPAS|MEXICO|ENVIO)$/.test(key);
+      return key.length >= 3 && !/^(MEXICO|ENVIO)$/.test(key);
     });
 
   const lineMatch = normalizer.bestLineMatch(safeCandidateLines, postalCode);
@@ -407,7 +453,7 @@ export function parseMeliLabel(
     const hit = zoneByOfficialKey.get(cleanColonia(lineMatch.colonia));
     if (hit) {
       return {
-        trackingId: cleanTrackingId,
+        trackingId: resolvedTrackingId,
         matchedZoneId: hit.zone.id,
         matchedColonia: hit.displayColonia,
         rawColoniaHint: null,
@@ -418,13 +464,13 @@ export function parseMeliLabel(
     }
   }
 
-  // 3. Fallback signal: unique Reynosa postalCode (88xxx) match when Colonia: is unreadable
+  // 3. Fallback signal: unique leader-configured postalCode match when Colonia: is unreadable
   if (postalCode) {
     const matchingZones = activeZones.filter((z) => z.postalCodes?.includes(postalCode));
     if (matchingZones.length === 1) {
       const onlyZone = matchingZones[0];
       return {
-        trackingId: cleanTrackingId,
+        trackingId: resolvedTrackingId,
         matchedZoneId: onlyZone.id,
         matchedColonia: getZonePrimaryColonia(onlyZone),
         rawColoniaHint: null,
@@ -436,7 +482,7 @@ export function parseMeliLabel(
   }
 
   return {
-    trackingId: cleanTrackingId,
+    trackingId: resolvedTrackingId,
     matchedZoneId: null,
     matchedColonia: null,
     rawColoniaHint: null,

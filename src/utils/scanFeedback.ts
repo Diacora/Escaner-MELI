@@ -11,6 +11,16 @@ export function triggerValidScanHaptic(): void {
   Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 }
 
+// Distinct short double-pulse warning when an ID has no matching zone (local "Sin zona" queue)
+export function triggerWarningUnresolvedHaptic(): void {
+  if (Platform.OS === 'android') {
+    Vibration.vibrate([0, 55, 65, 55]);
+    return;
+  }
+
+  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+}
+
 // Harsh double-buzz for local duplicates, sync-conflict duplicates, and scan errors
 export function triggerHarshDuplicateHaptic(): void {
   if (Platform.OS === 'android') {

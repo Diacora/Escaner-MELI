@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, FlatList, SafeAreaView, Modal, Button, Alert, AppState, Animated } from 'react-native';
+import { StyleSheet, Text, View, TextInput, TouchableOpacity, FlatList, SafeAreaView, Modal, Button, Alert, AppState, Animated, type GestureResponderEvent } from 'react-native';
 import { Camera, useCameraDevice, useCameraFormat, useCameraPermission, type CameraRuntimeError } from 'react-native-vision-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import QRCode from 'react-native-qrcode-svg';
@@ -44,12 +44,14 @@ import {
   clearPendingFeedbackHaptics,
   triggerHarshDuplicateHaptic,
   triggerValidScanHaptic,
+  triggerWarningUnresolvedHaptic,
 } from './src/utils/scanFeedback';
 import { COLORS } from './src/theme/colors';
 import ManagerDashboard from './src/components/ManagerDashboard';
 import SessionHistoryView from './src/components/SessionHistoryView';
 import TeamRosterDrawer, { type TeamRosterMember } from './src/components/TeamRosterDrawer';
 import { useMeliScanner } from './src/scanner/useMeliScanner';
+import { isSyntheticNoId } from './src/scanner/trackingIdExtractor';
 import UnresolvedPackageModal from './src/scanner/UnresolvedPackageModal';
 import type { DynamicZoneEntry, ParsedMeliLabel } from './src/scanner/types';
 
@@ -120,20 +122,47 @@ export default function App() {
     lookupScanActive,
   };
 
-  // Cámara
+  // Cámara (con soporte multi-cámara ultra gran angular 0.6x cuando el equipo lo soporta)
   const { hasPermission, requestPermission } = useCameraPermission();
-  const autoDevice = useCameraDevice('back');
+  const multiBackDevice = useCameraDevice('back', {
+    physicalDevices: ['ultra-wide-angle-camera', 'wide-angle-camera'],
+  });
+  const fallbackBackDevice = useCameraDevice('back');
   const [manualDevice, setManualDevice] = useState<any>(null);
-  const device = manualDevice || autoDevice;
+  const device = manualDevice || multiBackDevice || fallbackBackDevice;
   const format = useCameraFormat(device, [
     { videoResolution: { width: 1920, height: 1080 } },
     { fps: 20 },
   ]);
   const cameraFps = format ? Math.max(format.minFps, Math.min(20, format.maxFps)) : undefined;
+  const supportsUltraWide = !!device && device.minZoom < device.neutralZoom - 0.05;
+  const [zoomPreset, setZoomPreset] = useState<'wide' | 'normal'>('normal');
+  const wideZoomTarget = device
+    ? Math.max(device.minZoom, Number((device.neutralZoom * 0.6).toFixed(2)))
+    : 1;
+  const cameraZoom = device
+    ? zoomPreset === 'wide' && supportsUltraWide
+      ? wideZoomTarget
+      : device.neutralZoom
+    : undefined;
+  const wideZoomLabel =
+    device && supportsUltraWide
+      ? `${Math.max(0.5, Number((wideZoomTarget / device.neutralZoom).toFixed(1)))}x`
+      : '0.6x';
   const [cameraKey, setCameraKey] = useState(0);
   const [cameraTimeout, setCameraTimeout] = useState(false);
   const [cameraErrorBanner, setCameraErrorBanner] = useState<string | null>(null);
   const [flashlight, setFlashlight] = useState(false);
+  const [focusPoint, setFocusPoint] = useState<{ x: number; y: number } | null>(null);
+  const focusRingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapStartRef = useRef<{
+    pageX: number;
+    pageY: number;
+    locationX: number;
+    locationY: number;
+    at: number;
+    invalid: boolean;
+  } | null>(null);
   const [scanned, setScanned] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
   const [manualCode, setManualCode] = useState('');
@@ -169,6 +198,10 @@ export default function App() {
 
   const cameraRef = useRef<Camera | null>(null);
   const [unresolvedLabel, setUnresolvedLabel] = useState<ParsedMeliLabel | null>(null);
+  const [unresolvedQueue, setUnresolvedQueue] = useState<ParsedMeliLabel[]>([]);
+  const unresolvedQueueRef = useRef<ParsedMeliLabel[]>([]);
+  const [unresolvedBanner, setUnresolvedBanner] = useState<ParsedMeliLabel | null>(null);
+  const unresolvedBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const joiningRef = useRef(false);
   const zonesRef = useRef<ZonesMap>(DEFAULT_ZONES);
@@ -424,6 +457,8 @@ export default function App() {
       if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
       if (hudClearTimerRef.current) clearTimeout(hudClearTimerRef.current);
       if (conflictTimerRef.current) clearTimeout(conflictTimerRef.current);
+      if (unresolvedBannerTimerRef.current) clearTimeout(unresolvedBannerTimerRef.current);
+      if (focusRingTimerRef.current) clearTimeout(focusRingTimerRef.current);
       if (edgeFlashAnimRef.current) edgeFlashAnimRef.current.stop();
       clearPendingFeedbackHaptics();
     };
@@ -500,6 +535,9 @@ export default function App() {
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextAppState) => {
       const active = nextAppState === 'active';
+      if (!active) {
+        flushPendingScansRef.current();
+      }
       setIsAppActive(active);
       if (active) setCameraErrorBanner(null);
       appState.current = nextAppState;
@@ -679,6 +717,8 @@ export default function App() {
           text: isLeader ? 'Finalizar' : 'Salir',
           style: 'destructive',
           onPress: () => {
+            // Flush any buffered colonia-only package BEFORE closing session so it is not lost
+            flushPendingScansRef.current();
             if (isLeader && active.sessionId) {
               updateSessionStatus(active.sessionId, 'closed', active.operatorName).catch(() => {});
             }
@@ -690,6 +730,14 @@ export default function App() {
               clearTimeout(feedbackTimerRef.current);
               feedbackTimerRef.current = null;
             }
+            if (unresolvedBannerTimerRef.current) {
+              clearTimeout(unresolvedBannerTimerRef.current);
+              unresolvedBannerTimerRef.current = null;
+            }
+            if (focusRingTimerRef.current) {
+              clearTimeout(focusRingTimerRef.current);
+              focusRingTimerRef.current = null;
+            }
             if (edgeFlashAnimRef.current) {
               edgeFlashAnimRef.current.stop();
               edgeFlashAnimRef.current = null;
@@ -697,6 +745,11 @@ export default function App() {
             setEdgeFlashColor(null);
             setScanStatus({ type: null, message: '', zone: null });
             setUnresolvedLabel(null);
+            unresolvedQueueRef.current = [];
+            setUnresolvedQueue([]);
+            setUnresolvedBanner(null);
+            setFocusPoint(null);
+            setZoomPreset('normal');
             setModalVisible(false);
             setLeaderQRVisible(false);
             setRosterDrawerVisible(false);
@@ -728,6 +781,127 @@ export default function App() {
   };
 
   const resetScannerStateRef = useRef<() => void>(() => {});
+  const flushPendingScansRef = useRef<() => void>(() => {});
+
+  const removeFromUnresolvedQueue = useCallback((trackingId: string) => {
+    const clean = trackingId.trim();
+    if (!clean) return;
+    const prev = unresolvedQueueRef.current;
+    if (!prev.some((item) => item.trackingId === clean)) return;
+    const next = prev.filter((item) => item.trackingId !== clean);
+    unresolvedQueueRef.current = next;
+    setUnresolvedQueue(next);
+    setUnresolvedBanner((curr) => (curr?.trackingId === clean ? null : curr));
+  }, []);
+
+  const showUnresolvedBanner = useCallback((item: ParsedMeliLabel) => {
+    if (unresolvedBannerTimerRef.current) {
+      clearTimeout(unresolvedBannerTimerRef.current);
+      unresolvedBannerTimerRef.current = null;
+    }
+    setUnresolvedBanner(item);
+    unresolvedBannerTimerRef.current = setTimeout(() => {
+      unresolvedBannerTimerRef.current = null;
+      setUnresolvedBanner(null);
+    }, 5500);
+  }, []);
+
+  const enqueueLocalUnresolved = useCallback(
+    (parsed: ParsedMeliLabel) => {
+      const cleanId = parsed.trackingId.trim();
+      if (!cleanId) return;
+      const existingIdx = unresolvedQueueRef.current.findIndex((item) => item.trackingId === cleanId);
+      if (existingIdx >= 0) {
+        const prev = unresolvedQueueRef.current[existingIdx];
+        const merged: ParsedMeliLabel = {
+          ...prev,
+          rawColoniaHint: parsed.rawColoniaHint ?? prev.rawColoniaHint,
+          postalCode: parsed.postalCode ?? prev.postalCode,
+          rawSnippet: parsed.rawSnippet ?? prev.rawSnippet,
+        };
+        const next = unresolvedQueueRef.current.map((item, idx) => (idx === existingIdx ? merged : item));
+        unresolvedQueueRef.current = next;
+        setUnresolvedQueue(next);
+        return;
+      }
+
+      const next = [...unresolvedQueueRef.current, parsed];
+      unresolvedQueueRef.current = next;
+      setUnresolvedQueue(next);
+      triggerWarningUnresolvedHaptic();
+      showUnresolvedBanner(parsed);
+    },
+    [showUnresolvedBanner]
+  );
+
+  const openUnresolvedItem = useCallback((item: ParsedMeliLabel) => {
+    if (unresolvedBannerTimerRef.current) {
+      clearTimeout(unresolvedBannerTimerRef.current);
+      unresolvedBannerTimerRef.current = null;
+    }
+    setUnresolvedBanner(null);
+    setUnresolvedLabel(item);
+  }, []);
+
+  const handleCameraTouchStart = useCallback((e: GestureResponderEvent) => {
+    const touches = e.nativeEvent.touches;
+    if (touches.length !== 1) {
+      if (tapStartRef.current) tapStartRef.current.invalid = true;
+      return;
+    }
+    const t = touches[0];
+    tapStartRef.current = {
+      pageX: t.pageX,
+      pageY: t.pageY,
+      locationX: t.locationX,
+      locationY: t.locationY,
+      at: Date.now(),
+      invalid: false,
+    };
+  }, []);
+
+  const handleCameraTouchMove = useCallback((e: GestureResponderEvent) => {
+    const start = tapStartRef.current;
+    if (!start || start.invalid) return;
+    if (e.nativeEvent.touches.length > 1) {
+      start.invalid = true;
+      return;
+    }
+    const t = e.nativeEvent.touches[0];
+    if (!t) return;
+    const dx = Math.abs(t.pageX - start.pageX);
+    const dy = Math.abs(t.pageY - start.pageY);
+    if (dx > 12 || dy > 12) {
+      start.invalid = true;
+    }
+  }, []);
+
+  const handleCameraTouchEnd = useCallback(
+    (e: GestureResponderEvent) => {
+      const start = tapStartRef.current;
+      tapStartRef.current = null;
+      if (!start || start.invalid) return;
+      if (e.nativeEvent.touches.length > 0) return;
+      if (Date.now() - start.at > 300) return;
+      if (!device?.supportsFocus || !cameraRef.current) return;
+
+      const x = start.locationX;
+      const y = start.locationY;
+      setFocusPoint({ x, y });
+      if (focusRingTimerRef.current) clearTimeout(focusRingTimerRef.current);
+      focusRingTimerRef.current = setTimeout(() => {
+        focusRingTimerRef.current = null;
+        setFocusPoint(null);
+      }, 650);
+
+      try {
+        void cameraRef.current.focus({ x, y }).catch(() => {});
+      } catch {
+        // Ultra-wide or fixed-focus sensors may reject focus requests
+      }
+    },
+    [device]
+  );
 
   const handleSelectScanMode = (nextMode: ScanMode) => {
     setScanMode(nextMode);
@@ -798,6 +972,7 @@ export default function App() {
       rawColoniaHint?: string | null;
       status?: PackageStatus;
       zoneOverride?: ResolvedZone;
+      skipVisualFeedback?: boolean;
     }
   ) => {
     const { sessionId: activeSessionId, operatorName: activeOperatorName } = sessionRef.current;
@@ -821,16 +996,22 @@ export default function App() {
     });
 
     if (result.accepted) {
-      triggerValidScanHaptic();
-      triggerEdgeFlash(resolvedZone.colorHex, VALID_FLASH_DURATION_MS);
-      showScanStatus(
-        'success',
-        status === 'needs_review'
-          ? `✅ Paquete #${code}\nGuardado para revisión (${canonicalColonia})`
-          : `✅ Paquete #${code}\nColonia: ${canonicalColonia}`,
-        SUCCESS_TOAST_MS,
-        resolvedZone
-      );
+      if (!isSyntheticNoId(code)) {
+        removeFromUnresolvedQueue(code);
+      }
+      if (!options?.skipVisualFeedback) {
+        triggerValidScanHaptic();
+        triggerEdgeFlash(resolvedZone.colorHex, VALID_FLASH_DURATION_MS);
+        const idLabel = isSyntheticNoId(code) ? 'Sin ID' : `#${code}`;
+        showScanStatus(
+          'success',
+          status === 'needs_review'
+            ? `✅ Paquete ${idLabel}\nGuardado para revisión (${canonicalColonia})`
+            : `✅ Paquete ${idLabel}\nColonia: ${canonicalColonia}`,
+          SUCCESS_TOAST_MS,
+          resolvedZone
+        );
+      }
       setScannedCount((prev) => prev + 1);
     } else if (result.reason === 'duplicate') {
       triggerDuplicateFeedback(code, result.existingScannedBy);
@@ -890,13 +1071,12 @@ export default function App() {
     }
   };
 
-  // --- SCANNER HOOK (Option A: useCodeScanner + on-demand snapshot OCR) ---
+  // --- SCANNER HOOK (Continuous OCR + QR/1D asymmetric pairing, zero preview freeze) ---
   const {
     codeScanner,
     isCapturing,
-    lockedBarcode,
     hudMessage: scannerHudMessage,
-    triggerManualSnapshot,
+    flushPendingScans,
     resetScannerState,
   } = useMeliScanner({
     cameraRef,
@@ -904,6 +1084,7 @@ export default function App() {
     lookupScanActive,
     paused:
       !isLoggedIn ||
+      !isAppActive ||
       activeTab !== 'scanner' ||
       modalVisible ||
       unresolvedLabel !== null ||
@@ -911,7 +1092,23 @@ export default function App() {
       rosterDrawerVisible,
     activeZones: activeDynamicZones,
     isCodeAlreadyScanned: isCodeScanned,
-    onSortResolved: (parsed) => {
+    onSortVisualFeedback: (parsed) => {
+      const matchedZone = parsed.matchedZoneId ? zonesRef.current[parsed.matchedZoneId] : undefined;
+      const resolvedZone: ResolvedZone = matchedZone
+        ? {
+            zoneId: matchedZone.id,
+            zoneName: matchedZone.name,
+            colorHex: matchedZone.colorHex,
+            driverName: formatDriverLabel(getAssignedDriver(matchedZone)),
+          }
+        : UNASSIGNED_ZONE_FALLBACK;
+      const displayColonia =
+        parsed.matchedColonia || matchedZone?.colonias[0] || matchedZone?.name || 'SIN COLONIA';
+      triggerValidScanHaptic();
+      triggerEdgeFlash(resolvedZone.colorHex, VALID_FLASH_DURATION_MS);
+      showScanStatus('success', `✅ Colonia: ${displayColonia}`, SUCCESS_TOAST_MS, resolvedZone);
+    },
+    onSortCommit: (parsed, meta) => {
       const matchedZone = parsed.matchedZoneId ? zonesRef.current[parsed.matchedZoneId] : undefined;
       const zoneOverride: ResolvedZone | undefined = matchedZone
         ? {
@@ -929,11 +1126,12 @@ export default function App() {
           rawColoniaHint: parsed.rawColoniaHint,
           status: 'scanned',
           zoneOverride,
+          skipVisualFeedback: meta.alreadyNotifiedVisual,
         }
       );
     },
     onSortUnresolved: (parsed) => {
-      setUnresolvedLabel(parsed);
+      enqueueLocalUnresolved(parsed);
     },
     onSortDuplicate: (trackingId) => {
       triggerDuplicateFeedback(trackingId, getScannedBy(trackingId));
@@ -948,6 +1146,7 @@ export default function App() {
     },
   });
   resetScannerStateRef.current = resetScannerState;
+  flushPendingScansRef.current = flushPendingScans;
 
   const handleBarCodeScanned = (data: string) => {
     if (scanned || isCapturing) return;
@@ -978,6 +1177,7 @@ export default function App() {
     if (!unresolvedLabel) return;
     const target = unresolvedLabel;
     setUnresolvedLabel(null);
+    removeFromUnresolvedQueue(target.trackingId);
     processPackage(target.trackingId, zone.colonia || zone.name, {
       cp: target.postalCode,
       rawColoniaHint: target.rawColoniaHint,
@@ -995,6 +1195,7 @@ export default function App() {
     if (!unresolvedLabel) return;
     const target = unresolvedLabel;
     setUnresolvedLabel(null);
+    removeFromUnresolvedQueue(target.trackingId);
     processPackage(target.trackingId, target.rawColoniaHint || 'SIN COLONIA', {
       cp: target.postalCode,
       rawColoniaHint: target.rawColoniaHint,
@@ -1004,7 +1205,6 @@ export default function App() {
 
   const handleUnresolvedRetryScan = () => {
     setUnresolvedLabel(null);
-    resetScannerState();
   };
 
   const handleManualSubmit = () => {
@@ -1303,20 +1503,40 @@ export default function App() {
                 </View>
               ) : (
                 <>
-                  <Camera
-                    ref={cameraRef}
-                    key={`camera-scanner-${cameraKey}`}
+                  <View
                     style={StyleSheet.absoluteFill}
-                    device={device}
-                    format={format}
-                    fps={cameraFps}
-                    isActive={isAppActive && activeTab === 'scanner'}
-                    preview={true}
-                    torch={flashlight ? 'on' : 'off'}
-                    codeScanner={codeScanner}
-                    androidPreviewViewType="texture-view"
-                    onError={handleCameraError}
-                  />
+                    onTouchStart={handleCameraTouchStart}
+                    onTouchMove={handleCameraTouchMove}
+                    onTouchEnd={handleCameraTouchEnd}
+                  >
+                    <Camera
+                      ref={cameraRef}
+                      key={`camera-scanner-${cameraKey}`}
+                      style={StyleSheet.absoluteFill}
+                      device={device}
+                      format={format}
+                      fps={cameraFps}
+                      zoom={cameraZoom}
+                      enableZoomGesture={true}
+                      isActive={isAppActive && activeTab === 'scanner'}
+                      preview={true}
+                      torch={flashlight ? 'on' : 'off'}
+                      codeScanner={codeScanner}
+                      androidPreviewViewType="texture-view"
+                      onError={handleCameraError}
+                    />
+                  </View>
+
+                  {/* Visual tap-to-focus indicator */}
+                  {focusPoint && (
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.focusRing,
+                        { left: focusPoint.x - 28, top: focusPoint.y - 28 },
+                      ]}
+                    />
+                  )}
 
                   {/* Non-blocking Camera Restriction / Runtime Warning Banner */}
                   {cameraErrorBanner && (
@@ -1330,13 +1550,22 @@ export default function App() {
                     </TouchableOpacity>
                   )}
 
-                  {/* Tap-to-capture overlay when locked on 1D barcode awaiting QR/fallback */}
-                  {lockedBarcode !== null && !isCapturing && (
+                  {/* Non-blocking Unresolved Package Banner (tapping opens UnresolvedPackageModal) */}
+                  {unresolvedBanner && !cameraErrorBanner && !lastConflict && (
                     <TouchableOpacity
-                      style={StyleSheet.absoluteFill}
-                      activeOpacity={1}
-                      onPress={triggerManualSnapshot}
-                    />
+                      style={styles.unresolvedBanner}
+                      onPress={() => openUnresolvedItem(unresolvedBanner)}
+                      activeOpacity={0.9}
+                    >
+                      <Text style={styles.unresolvedBannerText} numberOfLines={2}>
+                        ⚠️ …{unresolvedBanner.trackingId.slice(-5)} ·{' '}
+                        {unresolvedBanner.rawColoniaHint
+                          ? `${unresolvedBanner.rawColoniaHint} sin zona`
+                          : 'Sin zona detectada'}{' '}
+                        — Tocar para asignar
+                      </Text>
+                      <Text style={styles.unresolvedBannerClose}>›</Text>
+                    </TouchableOpacity>
                   )}
 
                   {/* High-visibility Color-Coded Edge Flash Overlay */}
@@ -1381,24 +1610,57 @@ export default function App() {
                     </View>
                   )}
 
-                  {/* Scan guidance */}
+                  {/* Scan guidance (purely visual reference; OCR scans 100% of frame) */}
                   {!scanned && !scanStatus.type && (
                     <View style={styles.scanGuide} pointerEvents="none">
-                      <View style={[styles.scanFrame, { borderColor: 'rgba(255,230,0,0.8)' }]} />
+                      <View style={[styles.scanFrame, { borderColor: 'rgba(255,230,0,0.65)' }]} />
                       <Text style={styles.scanGuideText}>
                         {scannerHudMessage ??
                           hudHint ??
                           (lookupScanActive
-                            ? 'Apunta al código de barras del paquete a buscar'
+                            ? 'Apunta al QR o código de barras del paquete a buscar'
                             : scanMode === 'return'
-                              ? 'Escanea el código de barras para registrar devolución'
-                              : 'Apunta a toda la etiqueta para capturar código y colonia')}
+                              ? 'Escanea QR o código de barras para devolución'
+                              : 'Apunta a la etiqueta · lectura continua de colonia y QR')}
                       </Text>
                     </View>
                   )}
 
+                  {/* Non-blocking local "Sin zona (N)" queue chip */}
+                  {unresolvedQueue.length > 0 && !lookupScanActive && (
+                    <TouchableOpacity
+                      style={styles.unresolvedQueueChip}
+                      onPress={() => openUnresolvedItem(unresolvedQueue[0])}
+                      activeOpacity={0.85}
+                    >
+                      <Text style={styles.unresolvedQueueChipText}>
+                        ⚠️ Sin zona ({unresolvedQueue.length})
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+
                   {/* Floating Buttons */}
                   <View style={styles.floatingButtonsContainer}>
+                    {supportsUltraWide && (
+                      <TouchableOpacity
+                        style={[
+                          styles.floatingButton,
+                          zoomPreset === 'wide' && styles.floatingButtonActive,
+                        ]}
+                        onPress={() =>
+                          setZoomPreset((prev) => (prev === 'wide' ? 'normal' : 'wide'))
+                        }
+                      >
+                        <Text
+                          style={[
+                            styles.floatingZoomText,
+                            zoomPreset === 'wide' && styles.floatingZoomTextActive,
+                          ]}
+                        >
+                          {zoomPreset === 'wide' ? wideZoomLabel : '1x'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
                     <TouchableOpacity style={styles.floatingButton} onPress={() => setFlashlight(!flashlight)}>
                       <Text style={styles.floatingButtonText}>🔦</Text>
                     </TouchableOpacity>
@@ -1426,7 +1688,7 @@ export default function App() {
                     <View style={styles.feedItem}>
                       <View style={[styles.feedZoneDot, { backgroundColor: zoneInfo.colorHex }]} />
                       <Text style={styles.feedItemText} numberOfLines={1}>
-                        📦 #{item.code} | {item.colonia} — por {operatorStr} ({timeStr})
+                        📦 {isSyntheticNoId(item.code) ? 'Sin ID' : `#${item.code}`} | {item.colonia} — por {operatorStr} ({timeStr})
                       </Text>
                     </View>
                   );
@@ -1466,6 +1728,7 @@ export default function App() {
         visible={unresolvedLabel !== null}
         parsedLabel={unresolvedLabel}
         zones={activeDynamicZones}
+        queueCount={unresolvedQueue.length}
         onRetryScan={handleUnresolvedRetryScan}
         onSelectZone={handleUnresolvedSelectZone}
         onSendToNeedsReview={handleUnresolvedNeedsReview}
@@ -1630,21 +1893,30 @@ const styles = StyleSheet.create({
   permissionContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: COLORS.white },
 
   scanGuide: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center', zIndex: 2 },
-  scanFrame: { width: 250, height: 150, borderWidth: 2, borderColor: 'rgba(255,230,0,0.8)', borderRadius: 12 },
-  scanGuideText: { color: 'white', marginTop: 12, fontSize: 14, textShadowColor: '#000', textShadowOffset: { width: 1, height: 1 }, textShadowRadius: 3 },
+  scanFrame: { width: '88%', height: '70%', borderWidth: 2, borderColor: 'rgba(255,230,0,0.65)', borderRadius: 14 },
+  scanGuideText: { color: 'white', marginTop: 10, fontSize: 13, textAlign: 'center', paddingHorizontal: 16, textShadowColor: '#000', textShadowOffset: { width: 1, height: 1 }, textShadowRadius: 3 },
+  focusRing: { position: 'absolute', width: 56, height: 56, borderRadius: 28, borderWidth: 2, borderColor: COLORS.primary, zIndex: 14 },
+  unresolvedBanner: { position: 'absolute', top: 10, left: 12, right: 12, zIndex: 26, backgroundColor: '#FFFBEB', borderWidth: 1.5, borderColor: '#D97706', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', elevation: 6 },
+  unresolvedBannerText: { color: '#92400E', fontSize: 12, fontWeight: 'bold', flex: 1, marginRight: 8 },
+  unresolvedBannerClose: { color: '#92400E', fontSize: 18, fontWeight: 'bold' },
+  unresolvedQueueChip: { position: 'absolute', bottom: 16, left: 14, zIndex: 16, backgroundColor: COLORS.primary, borderWidth: 1.5, borderColor: COLORS.accent, borderRadius: 20, paddingHorizontal: 12, paddingVertical: 8, elevation: 4 },
+  unresolvedQueueChipText: { color: COLORS.accent, fontSize: 12, fontWeight: 'bold' },
 
-  floatingButtonsContainer: { position: 'absolute', bottom: 20, right: 20, zIndex: 15 },
-  floatingButton: { width: 50, height: 50, backgroundColor: 'rgba(255,255,255,0.8)', borderRadius: 25, justifyContent: 'center', alignItems: 'center', marginBottom: 12, elevation: 3 },
+  floatingButtonsContainer: { position: 'absolute', bottom: 16, right: 16, zIndex: 15 },
+  floatingButton: { width: 48, height: 48, backgroundColor: 'rgba(255,255,255,0.85)', borderRadius: 24, justifyContent: 'center', alignItems: 'center', marginBottom: 10, elevation: 3 },
+  floatingButtonActive: { backgroundColor: COLORS.primary, borderWidth: 1.5, borderColor: COLORS.accent },
   floatingButtonText: { fontSize: 20 },
+  floatingZoomText: { fontSize: 13, fontWeight: 'bold', color: COLORS.accent },
+  floatingZoomTextActive: { color: COLORS.accent },
 
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' },
   modalContent: { backgroundColor: COLORS.white, padding: 25, borderRadius: 10, width: '85%' },
   modalTitle: { fontSize: 18, fontWeight: 'bold', marginBottom: 15 },
   modalButtons: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 },
 
-  feedContainer: { height: 160, backgroundColor: COLORS.white, padding: 15 },
-  feedTitle: { fontWeight: 'bold', marginBottom: 8, color: COLORS.text },
-  feedItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6, borderBottomWidth: 1, borderColor: '#eee' },
+  feedContainer: { height: 92, backgroundColor: COLORS.white, paddingHorizontal: 12, paddingVertical: 8 },
+  feedTitle: { fontWeight: 'bold', fontSize: 12, marginBottom: 4, color: COLORS.text },
+  feedItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 4, borderBottomWidth: 1, borderColor: '#eee' },
   feedZoneDot: { width: 8, height: 8, borderRadius: 4, marginRight: 8, flexShrink: 0 },
   feedItemText: { fontSize: 13, color: '#555', flexShrink: 1 },
 
