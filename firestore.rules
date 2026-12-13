@@ -90,10 +90,19 @@ service cloud.firestore {
               !exists(/databases/$(database)/documents/sessions/$(sessionId))
               && getAfter(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'open'
             )
+            || (
+              'reconciledFrom' in request.resource.data
+              && request.resource.data.reconciledFrom is string
+              && request.resource.data.reconciledFrom.matches('^NOID-[A-Za-z0-9]+$')
+              && !code.matches('^NOID-.*$')
+              && exists(/databases/$(database)/documents/sessions/$(sessionId)/packages/$(request.resource.data.reconciledFrom))
+              && !existsAfter(/databases/$(database)/documents/sessions/$(sessionId)/packages/$(request.resource.data.reconciledFrom))
+            )
           )
           && request.resource.data.keys().hasOnly([
             'code', 'colonia', 'cp', 'rawColoniaHint', 'zoneId', 'assignedTo',
-            'status', 'scannedBy', 'scannedAt', 'updatedAt', 'returnedAt', 'transferLog'
+            'status', 'scannedBy', 'scannedAt', 'updatedAt', 'returnedAt', 'transferLog',
+            'reconciledFrom'
           ])
           && request.resource.data.code == code
           && request.resource.data.colonia is string
@@ -110,7 +119,9 @@ service cloud.firestore {
             || isNeedsReviewResolution(resource.data, request.resource.data)
           );
 
-        allow delete: if false;
+        allow delete: if code.matches('^NOID-[A-Za-z0-9]+$')
+          && resource.data.code == code
+          && resource.data.status != 'returned';
       }
     }
   }

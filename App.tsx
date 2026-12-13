@@ -52,6 +52,10 @@ import SessionHistoryView from './src/components/SessionHistoryView';
 import TeamRosterDrawer, { type TeamRosterMember } from './src/components/TeamRosterDrawer';
 import { useMeliScanner } from './src/scanner/useMeliScanner';
 import { isSyntheticNoId } from './src/scanner/trackingIdExtractor';
+import {
+  getUnresolvedQueueStorageKey,
+  sanitizeUnresolvedQueue,
+} from './src/scanner/zoneCatalogUtils';
 import UnresolvedPackageModal from './src/scanner/UnresolvedPackageModal';
 import type { DynamicZoneEntry, ParsedMeliLabel } from './src/scanner/types';
 
@@ -200,6 +204,7 @@ export default function App() {
   const [unresolvedLabel, setUnresolvedLabel] = useState<ParsedMeliLabel | null>(null);
   const [unresolvedQueue, setUnresolvedQueue] = useState<ParsedMeliLabel[]>([]);
   const unresolvedQueueRef = useRef<ParsedMeliLabel[]>([]);
+  const unresolvedPersistChainRef = useRef<Promise<void>>(Promise.resolve());
   const [unresolvedBanner, setUnresolvedBanner] = useState<ParsedMeliLabel | null>(null);
   const unresolvedBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -492,7 +497,33 @@ export default function App() {
     AsyncStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session)).catch(() => {});
   };
 
+  const persistUnresolvedQueue = useCallback((targetSessionId: string, items: ParsedMeliLabel[]) => {
+    const cleanSessionId = targetSessionId.trim();
+    if (!cleanSessionId) return;
+    const key = getUnresolvedQueueStorageKey(cleanSessionId);
+    const snapshot = sanitizeUnresolvedQueue(items);
+    unresolvedPersistChainRef.current = unresolvedPersistChainRef.current
+      .then(() =>
+        snapshot.length > 0
+          ? AsyncStorage.setItem(key, JSON.stringify(snapshot))
+          : AsyncStorage.removeItem(key)
+      )
+      .catch(() => {});
+  }, []);
+
+  const clearPersistedUnresolvedQueue = useCallback((targetSessionId?: string | null) => {
+    const cleanSessionId = targetSessionId?.trim();
+    if (!cleanSessionId) return;
+    const key = getUnresolvedQueueStorageKey(cleanSessionId);
+    unresolvedPersistChainRef.current = unresolvedPersistChainRef.current
+      .then(() => AsyncStorage.removeItem(key))
+      .catch(() => {});
+  }, []);
+
   const clearPersistedSession = () => {
+    if (savedSession?.sessionId) {
+      clearPersistedUnresolvedQueue(savedSession.sessionId);
+    }
     setSavedSession(null);
     AsyncStorage.removeItem(SESSION_STORAGE_KEY).catch(() => {});
   };
@@ -566,6 +597,9 @@ export default function App() {
   useEffect(() => {
     if (!isLoggedIn || !sessionId) {
       setSessionSummary(null);
+      unresolvedQueueRef.current = [];
+      setUnresolvedQueue([]);
+      setUnresolvedBanner(null);
       return;
     }
     let mounted = true;
@@ -573,6 +607,32 @@ export default function App() {
     getCachedSessionZones(sessionId).then((cached) => {
       if (mounted && cached) applyZones(cached);
     });
+
+    // Rehydrate persisted local "Sin zona (N)" queue for the active session
+    const queueKey = getUnresolvedQueueStorageKey(sessionId);
+    AsyncStorage.getItem(queueKey)
+      .then((raw) => {
+        if (!mounted || sessionRef.current.sessionId !== sessionId) return;
+        const restored = raw ? sanitizeUnresolvedQueue(JSON.parse(raw)) : [];
+        const mergedMap = new Map<string, ParsedMeliLabel>();
+        for (const item of restored) {
+          if (!isCodeScanned(item.trackingId)) {
+            mergedMap.set(item.trackingId, item);
+          }
+        }
+        for (const item of unresolvedQueueRef.current) {
+          if (!isCodeScanned(item.trackingId)) {
+            mergedMap.set(item.trackingId, item);
+          }
+        }
+        const merged = Array.from(mergedMap.values());
+        unresolvedQueueRef.current = merged;
+        setUnresolvedQueue(merged);
+        if (restored.length !== merged.length) {
+          persistUnresolvedQueue(sessionId, merged);
+        }
+      })
+      .catch(() => {});
 
     const unsubFeed = subscribeSessionLiveFeed(
       sessionId,
@@ -722,6 +782,7 @@ export default function App() {
             if (isLeader && active.sessionId) {
               updateSessionStatus(active.sessionId, 'closed', active.operatorName).catch(() => {});
             }
+            clearPersistedUnresolvedQueue(active.sessionId);
             clearPersistedSession();
             resetScannerStateRef.current();
             updateHudHint(null);
@@ -783,16 +844,32 @@ export default function App() {
   const resetScannerStateRef = useRef<() => void>(() => {});
   const flushPendingScansRef = useRef<() => void>(() => {});
 
-  const removeFromUnresolvedQueue = useCallback((trackingId: string) => {
-    const clean = trackingId.trim();
-    if (!clean) return;
-    const prev = unresolvedQueueRef.current;
-    if (!prev.some((item) => item.trackingId === clean)) return;
-    const next = prev.filter((item) => item.trackingId !== clean);
-    unresolvedQueueRef.current = next;
-    setUnresolvedQueue(next);
-    setUnresolvedBanner((curr) => (curr?.trackingId === clean ? null : curr));
-  }, []);
+  const removeFromUnresolvedQueue = useCallback(
+    (trackingId: string) => {
+      const clean = trackingId.trim();
+      if (!clean) return;
+      const prev = unresolvedQueueRef.current;
+      if (!prev.some((item) => item.trackingId === clean)) return;
+      const next = prev.filter((item) => item.trackingId !== clean);
+      unresolvedQueueRef.current = next;
+      setUnresolvedQueue(next);
+      setUnresolvedBanner((curr) => (curr?.trackingId === clean ? null : curr));
+      persistUnresolvedQueue(sessionRef.current.sessionId, next);
+    },
+    [persistUnresolvedQueue]
+  );
+
+  // Prune any persisted "Sin zona" entries once synced/scanned by another device
+  useEffect(() => {
+    if (!isLoggedIn || !sessionId || unresolvedQueueRef.current.length === 0) return;
+    const filtered = unresolvedQueueRef.current.filter((item) => !isCodeScanned(item.trackingId));
+    if (filtered.length !== unresolvedQueueRef.current.length) {
+      unresolvedQueueRef.current = filtered;
+      setUnresolvedQueue(filtered);
+      setUnresolvedBanner((curr) => (curr && isCodeScanned(curr.trackingId) ? null : curr));
+      persistUnresolvedQueue(sessionId, filtered);
+    }
+  }, [isLoggedIn, sessionId, operatorScanCounts, liveFeed, isCodeScanned, persistUnresolvedQueue]);
 
   const showUnresolvedBanner = useCallback((item: ParsedMeliLabel) => {
     if (unresolvedBannerTimerRef.current) {
@@ -822,16 +899,18 @@ export default function App() {
         const next = unresolvedQueueRef.current.map((item, idx) => (idx === existingIdx ? merged : item));
         unresolvedQueueRef.current = next;
         setUnresolvedQueue(next);
+        persistUnresolvedQueue(sessionRef.current.sessionId, next);
         return;
       }
 
       const next = [...unresolvedQueueRef.current, parsed];
       unresolvedQueueRef.current = next;
       setUnresolvedQueue(next);
+      persistUnresolvedQueue(sessionRef.current.sessionId, next);
       triggerWarningUnresolvedHaptic();
       showUnresolvedBanner(parsed);
     },
-    [showUnresolvedBanner]
+    [persistUnresolvedQueue, showUnresolvedBanner]
   );
 
   const openUnresolvedItem = useCallback((item: ParsedMeliLabel) => {

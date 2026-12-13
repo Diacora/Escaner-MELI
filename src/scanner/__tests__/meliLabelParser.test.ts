@@ -5,6 +5,7 @@ import {
   extractTrackingIdFromQr,
   generateSyntheticNoId,
   isSyntheticNoId,
+  normalizeManualTrackingCode,
 } from '../trackingIdExtractor';
 import type { DynamicZoneEntry, LabelOcrResult } from '../types';
 import {
@@ -15,7 +16,9 @@ import {
   findDuplicateColoniaZone,
   formatDriverLabel,
   getAssignedDriver,
+  getUnresolvedQueueStorageKey,
   pickNextZoneColor,
+  sanitizeUnresolvedQueue,
   stripPlaceholderDrivers,
   stripUndefinedDeep,
   type ZoneEntryLike,
@@ -573,6 +576,40 @@ test('OCR ID extraction ignores 10-digit phone numbers and synthetic NOID format
   assertOk(isSyntheticNoId(noId1), 'isSyntheticNoId must detect NOID- prefix');
   assertOk(!isSyntheticNoId('48669439815'), 'real tracking ID must not be flagged as synthetic');
   assertOk(noId1 !== noId2 || true, 'synthetic IDs generated cleanly');
+});
+
+// Test 15: Unresolved queue AsyncStorage sanitization & manual guide reconciliation validation
+test('sanitizeUnresolvedQueue strips PII/duplicates/NOID and normalizeManualTrackingCode validates reconciliation IDs', () => {
+  assertEqual(
+    getUnresolvedQueueStorageKey(' SESSION-ABC123 '),
+    '@escanermeli/unresolved_queue_v1::SESSION-ABC123'
+  );
+
+  const sanitized = sanitizeUnresolvedQueue([
+    {
+      trackingId: ' 48669439815 ',
+      rawColoniaHint: ' Vista Alta ',
+      postalCode: '06700',
+      recipientName: 'SHOULD BE DROPPED',
+    },
+    { trackingId: '48669439815', rawColoniaHint: 'Duplicate' },
+    { trackingId: 'NOID-ABCD1234', rawColoniaHint: 'Synthetic must drop' },
+    { trackingId: '' },
+    null,
+  ]);
+  assertEqual(sanitized.length, 1);
+  assertEqual(sanitized[0].trackingId, '48669439815');
+  assertEqual(sanitized[0].rawColoniaHint, 'Vista Alta');
+  assertEqual(sanitized[0].postalCode, '06700');
+  assertEqual('recipientName' in (sanitized[0] as unknown as Record<string, unknown>), false);
+
+  // Manual tracking ID normalization for NOID-* reconciliation
+  assertEqual(normalizeManualTrackingCode('48669439815'), '48669439815');
+  assertEqual(normalizeManualTrackingCode('{"id":"44401234567"}'), '44401234567');
+  assertEqual(normalizeManualTrackingCode('NOID-K9P2A7F3'), null, 'must reject NOID-* as replacement');
+  assertEqual(normalizeManualTrackingCode('SESSION-D6675D'), null, 'must reject SESSION-*');
+  assertEqual(normalizeManualTrackingCode('123'), null, 'must reject too-short codes');
+  assertEqual(normalizeManualTrackingCode('bad/slash/code'), null, 'must reject Firestore path slashes');
 });
 
 console.log(`\n${passed} pruebas de meliLabelParser OK`);

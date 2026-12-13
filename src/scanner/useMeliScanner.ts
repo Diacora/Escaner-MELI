@@ -22,6 +22,7 @@ const CONTINUOUS_OCR_INTERVAL_MS = 850;
 const INITIAL_OCR_WARMUP_MS = 350;
 const ID_FIRST_PAIR_WINDOW_MS = 4000;
 const COLONIA_FIRST_BUFFER_MS = 1100;
+const OPTIMISTIC_VISUAL_DELAY_MS = 200;
 const NOID_COOLDOWN_MS = 2000;
 const POST_COMMIT_GRACE_MS = 2200;
 const SAME_CODE_DEBOUNCE_MS = 1600;
@@ -68,6 +69,8 @@ interface PendingColoniaState {
   parsed: ParsedMeliLabel;
   dedupKey: string;
   detectedAt: number;
+  visualNotified: boolean;
+  visualTimer: ReturnType<typeof setTimeout> | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -204,16 +207,27 @@ export function useMeliScanner({
     [isInPostCommitGrace]
   );
 
+  const cancelPendingColonia = useCallback(() => {
+    const pending = pendingColoniaRef.current;
+    if (!pending) return;
+    if (pending.visualTimer) clearTimeout(pending.visualTimer);
+    if (pending.timer) clearTimeout(pending.timer);
+    pendingColoniaRef.current = null;
+  }, []);
+
   /**
    * Flushes any colonia-first buffered package to the outbox/Firestore.
    * - With overrideTrackingId: pairs into a single real-ID package (or aborts if duplicate).
    * - Without overrideTrackingId: assigns a unique NOID-XXXXXXXX synthetic ID.
    */
   const flushPendingColonia = useCallback(
-    (overrideTrackingId?: string) => {
+    (overrideTrackingId?: string, suppressVisualOnFlush = false) => {
       const pending = pendingColoniaRef.current;
       if (!pending) return;
 
+      if (pending.visualTimer) {
+        clearTimeout(pending.visualTimer);
+      }
       if (pending.timer) {
         clearTimeout(pending.timer);
       }
@@ -230,7 +244,10 @@ export function useMeliScanner({
             ...pending.parsed,
             trackingId: overrideTrackingId,
           },
-          { alreadyNotifiedVisual: true, isSyntheticNoId: false }
+          {
+            alreadyNotifiedVisual: pending.visualNotified || suppressVisualOnFlush,
+            isSyntheticNoId: false,
+          }
         );
         return;
       }
@@ -241,7 +258,10 @@ export function useMeliScanner({
           ...pending.parsed,
           trackingId: syntheticId,
         },
-        { alreadyNotifiedVisual: true, isSyntheticNoId: true }
+        {
+          alreadyNotifiedVisual: pending.visualNotified || suppressVisualOnFlush,
+          isSyntheticNoId: true,
+        }
       );
     },
     [emitDuplicate]
@@ -322,14 +342,20 @@ export function useMeliScanner({
 
     const token = runTokenRef.current;
     ocrInFlightRef.current = true;
+    let snapshotPath: string | null = null;
+    let cleanedByNative = false;
 
     try {
       const snapshot = await cam.takeSnapshot({ quality: SNAPSHOT_QUALITY });
-      if (!mountedRef.current || token !== runTokenRef.current) {
-        // Still pass to native cleanup via recognizeLabelText? No — avoid extra OCR work when exited.
+      snapshotPath = snapshot?.path ?? null;
+      if (!snapshotPath) return;
+
+      if (!mountedRef.current || token !== runTokenRef.current || stateRef.current.paused) {
         return;
       }
-      const ocrResult = await recognizeLabelText(snapshot.path, true);
+
+      cleanedByNative = true;
+      const ocrResult = await recognizeLabelText(snapshotPath, true);
       if (!mountedRef.current || token !== runTokenRef.current || stateRef.current.paused) {
         return;
       }
@@ -362,6 +388,9 @@ export function useMeliScanner({
         flashHudHint(null);
 
         if (stateRef.current.isCodeAlreadyScanned(pairedId)) {
+          if (pendingColoniaRef.current?.dedupKey === dedupKey) {
+            cancelPendingColonia();
+          }
           emitDuplicate(pairedId);
           return;
         }
@@ -404,22 +433,38 @@ export function useMeliScanner({
       }
 
       noIdCooldownRef.current.set(dedupKey, now);
-      // Immediate visual/haptic confirmation to operator while holding 1.1s internal buffer for QR/1D
-      stateRef.current.onSortVisualFeedback(parsed);
 
-      const bufferTimer = setTimeout(() => {
-        flushPendingColonia();
-      }, COLONIA_FIRST_BUFFER_MS);
-
-      pendingColoniaRef.current = {
+      const entry: PendingColoniaState = {
         parsed,
         dedupKey,
         detectedAt: now,
-        timer: bufferTimer,
+        visualNotified: false,
+        visualTimer: null,
+        timer: null,
       };
+
+      // Defer optimistic green flash by 200 ms so a fast duplicate QR/1D cancels it cleanly (no green->red flash)
+      entry.visualTimer = setTimeout(() => {
+        entry.visualTimer = null;
+        if (pendingColoniaRef.current !== entry || !mountedRef.current || stateRef.current.paused) {
+          return;
+        }
+        entry.visualNotified = true;
+        stateRef.current.onSortVisualFeedback(parsed);
+      }, OPTIMISTIC_VISUAL_DELAY_MS);
+
+      entry.timer = setTimeout(() => {
+        flushPendingColonia();
+      }, COLONIA_FIRST_BUFFER_MS);
+
+      pendingColoniaRef.current = entry;
     } catch {
       // Silently ignore transient camera/OCR frame errors — never pause or block preview
     } finally {
+      if (snapshotPath && !cleanedByNative) {
+        // Guarantee temp JPEG cleanup via native module's finally block even on pause, token change, or unmount
+        void recognizeLabelText(snapshotPath, true).catch(() => {});
+      }
       ocrInFlightRef.current = false;
       if (
         mountedRef.current &&
@@ -433,6 +478,7 @@ export function useMeliScanner({
     }
   }, [
     cameraRef,
+    cancelPendingColonia,
     clearPendingId,
     emitDuplicate,
     flashHudHint,
@@ -444,13 +490,13 @@ export function useMeliScanner({
   runSingleOcrTickRef.current = runSingleOcrTick;
 
   const flushPendingScans = useCallback(() => {
-    flushPendingColonia();
+    flushPendingColonia(undefined, true);
   }, [flushPendingColonia]);
 
   const resetScannerState = useCallback(() => {
     runTokenRef.current += 1;
     clearOcrTimer();
-    flushPendingColonia();
+    flushPendingColonia(undefined, true);
     clearPendingId();
     clearHudTimer();
     noIdCooldownRef.current.clear();
@@ -471,7 +517,7 @@ export function useMeliScanner({
     if (!shouldRunContinuousOcr) {
       runTokenRef.current += 1;
       clearOcrTimer();
-      flushPendingColonia();
+      flushPendingColonia(undefined, true);
       clearPendingId();
       flashHudHint(null);
       return;
@@ -485,7 +531,7 @@ export function useMeliScanner({
         runTokenRef.current += 1;
       }
       clearOcrTimer();
-      flushPendingColonia();
+      flushPendingColonia(undefined, true);
       clearPendingId();
     };
   }, [
@@ -506,7 +552,7 @@ export function useMeliScanner({
       runTokenRef.current += 1;
       clearOcrTimer();
       clearHudTimer();
-      flushPendingColonia();
+      flushPendingColonia(undefined, true);
       clearPendingId();
     };
   }, [clearHudTimer, clearOcrTimer, clearPendingId, flushPendingColonia]);
@@ -556,11 +602,8 @@ export function useMeliScanner({
 
       // 4. Sort mode — Check session duplicate Set first
       if (current.isCodeAlreadyScanned(trackingId)) {
-        // If an already-scanned box triggered a colonia-only buffer moments ago, discard buffer & warn duplicate
-        if (pendingColoniaRef.current) {
-          if (pendingColoniaRef.current.timer) clearTimeout(pendingColoniaRef.current.timer);
-          pendingColoniaRef.current = null;
-        }
+        // Cancel any pending colonia buffer AND its 200ms optimistic green flash before showing duplicate error
+        cancelPendingColonia();
         emitDuplicate(trackingId);
         return;
       }
@@ -604,6 +647,7 @@ export function useMeliScanner({
       }
     },
     [
+      cancelPendingColonia,
       clearOcrTimer,
       emitDuplicate,
       escalatePendingId,

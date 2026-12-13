@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { basicNormalize } from '../../utils/coloniaNormalizer';
 import {
+  DuplicatePackageError,
   UNASSIGNED_ZONE_FALLBACK,
   UNASSIGNED_ZONE_ID,
   compareZones,
@@ -21,6 +22,8 @@ import {
   formatDriverLabel,
   getAssignedDriver,
   getZoneById,
+  normalizeManualTrackingCode,
+  reconcileNoIdPackage,
   resolveNeedsReviewPackage,
   sortZones,
   transferPackage,
@@ -32,6 +35,7 @@ import {
   type ZonesMap,
 } from '../services/firestoreService';
 import { COLORS } from '../theme/colors';
+import { isSyntheticNoId } from '../scanner/trackingIdExtractor';
 import { splitTrackingIdHighlight } from '../scanner/types';
 import { stripZoneLabelPrefix } from '../scanner/zoneCatalogUtils';
 
@@ -74,6 +78,7 @@ export default function SessionHistoryView({
   const [sessionPackages, setSessionPackages] = useState<LiveFeedPackage[]>([]);
   const [loadingPackages, setLoadingPackages] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [filterMode, setFilterMode] = useState<'all' | 'noid'>('all');
   const [expandedPkgId, setExpandedPkgId] = useState<string | null>(null);
 
   // Reassignment modal state
@@ -81,6 +86,11 @@ export default function SessionHistoryView({
   const [reassignFilter, setReassignFilter] = useState('');
   const [reassignBusy, setReassignBusy] = useState(false);
   const [reassignNotice, setReassignNotice] = useState<string | null>(null);
+
+  // NOID-* manual guide reconciliation modal state
+  const [reconcilingPkg, setReconcilingPkg] = useState<LiveFeedPackage | null>(null);
+  const [reconcileCodeInput, setReconcileCodeInput] = useState('');
+  const [reconcileBusy, setReconcileBusy] = useState(false);
 
   const loadSessions = useCallback(async () => {
     setLoadingSessions(true);
@@ -102,8 +112,11 @@ export default function SessionHistoryView({
   const openSessionDetail = async (session: SessionDoc) => {
     setSelectedSession(session);
     setSearchQuery('');
+    setFilterMode('all');
     setExpandedPkgId(null);
     setReassignNotice(null);
+    setReconcilingPkg(null);
+    setReconcileCodeInput('');
     setSessionPackages([]);
     setLoadingPackages(true);
     try {
@@ -151,10 +164,19 @@ export default function SessionHistoryView({
     return rows.sort(compareZones);
   }, [selectedSession, sortedEffectiveZones]);
 
+  const noIdCount = useMemo(
+    () => sessionPackages.filter((pkg) => isSyntheticNoId(pkg.code)).length,
+    [sessionPackages]
+  );
+
   const filteredPackages = useMemo(() => {
+    const base =
+      filterMode === 'noid'
+        ? sessionPackages.filter((pkg) => isSyntheticNoId(pkg.code))
+        : sessionPackages;
     const q = searchQuery.trim().toUpperCase();
-    if (!q) return sessionPackages;
-    return sessionPackages.filter((pkg) => {
+    if (!q) return base;
+    return base.filter((pkg) => {
       const zInfo = getZoneById(pkg.zoneId, effectiveZones);
       return (
         pkg.code.toUpperCase().includes(q) ||
@@ -163,7 +185,7 @@ export default function SessionHistoryView({
         zInfo.zoneName.toUpperCase().includes(q)
       );
     });
-  }, [sessionPackages, searchQuery, effectiveZones]);
+  }, [sessionPackages, filterMode, searchQuery, effectiveZones]);
 
   const filteredReassignZones = useMemo(() => {
     const q = basicNormalize(reassignFilter);
@@ -180,6 +202,70 @@ export default function SessionHistoryView({
     if (pkg.status === 'returned') return;
     setReassignFilter('');
     setReassigningPkg(pkg);
+  };
+
+  const handleOpenReconcile = (pkg: LiveFeedPackage) => {
+    if (pkg.status === 'returned' || !isSyntheticNoId(pkg.code)) return;
+    setReconcileCodeInput('');
+    setReconcilingPkg(pkg);
+  };
+
+  const handleConfirmReconcile = async () => {
+    if (!selectedSession || !reconcilingPkg) return;
+    const cleanNewCode = normalizeManualTrackingCode(reconcileCodeInput);
+    if (!cleanNewCode) {
+      Alert.alert(
+        'Guía inválida',
+        'Ingresa un código de guía válido (6–32 caracteres, sin espacios ni prefijo NOID-).'
+      );
+      return;
+    }
+
+    setReconcileBusy(true);
+    try {
+      const result = await reconcileNoIdPackage({
+        sessionId: selectedSession.id,
+        noIdCode: reconcilingPkg.code,
+        newCode: cleanNewCode,
+      });
+
+      setSessionPackages((prev) =>
+        prev.map((p) =>
+          p.id === reconcilingPkg.id
+            ? {
+                ...p,
+                id: result.newCode,
+                code: result.newCode,
+                reconciledFrom: result.oldCode,
+              }
+            : p
+        )
+      );
+      if (expandedPkgId === reconcilingPkg.id) {
+        setExpandedPkgId(result.newCode);
+      }
+      setReassignNotice(
+        `Guía vinculada: #…${result.newCode.slice(-5)} · ya disponible para devolución`
+      );
+      setReconcilingPkg(null);
+      setReconcileCodeInput('');
+    } catch (err: any) {
+      if (err instanceof DuplicatePackageError) {
+        Alert.alert(
+          'Guía duplicada',
+          `La guía #${err.code} ya existe en esta sesión (escaneada por ${err.existingScannedBy}).`
+        );
+      } else if (err?.code === 'permission-denied') {
+        Alert.alert(
+          'Permiso denegado',
+          'Despliega las reglas actualizadas de Firestore (firestore.rules) para habilitar la vinculación de registros Sin ID.'
+        );
+      } else {
+        Alert.alert('Error', err?.message || 'No se pudo vincular la guía.');
+      }
+    } finally {
+      setReconcileBusy(false);
+    }
   };
 
   const handleConfirmReassign = async (targetZone: ZoneConfig) => {
@@ -391,6 +477,30 @@ export default function SessionHistoryView({
           <Text style={styles.cardTitle}>
             Paquetes ({filteredPackages.length} / {sessionPackages.length})
           </Text>
+          <View style={styles.filterChipsRow}>
+            <TouchableOpacity
+              style={[styles.filterChip, filterMode === 'all' && styles.filterChipActive]}
+              onPress={() => setFilterMode('all')}
+              activeOpacity={0.8}
+            >
+              <Text
+                style={[styles.filterChipText, filterMode === 'all' && styles.filterChipTextActive]}
+              >
+                Todos ({sessionPackages.length})
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.filterChip, filterMode === 'noid' && styles.filterChipActive]}
+              onPress={() => setFilterMode('noid')}
+              activeOpacity={0.8}
+            >
+              <Text
+                style={[styles.filterChipText, filterMode === 'noid' && styles.filterChipTextActive]}
+              >
+                Sin ID ({noIdCount})
+              </Text>
+            </TouchableOpacity>
+          </View>
           <TextInput
             style={styles.searchInput}
             placeholder="Buscar por código, últimos 4 o colonia..."
@@ -401,13 +511,18 @@ export default function SessionHistoryView({
           {loadingPackages ? (
             <ActivityIndicator color={COLORS.accent} style={{ marginVertical: 14 }} />
           ) : filteredPackages.length === 0 ? (
-            <Text style={styles.emptyText}>No hay paquetes que coincidan.</Text>
+            <Text style={styles.emptyText}>
+              {filterMode === 'noid'
+                ? 'No hay paquetes Sin ID en esta sesión.'
+                : 'No hay paquetes que coincidan.'}
+            </Text>
           ) : (
             filteredPackages.map((pkg) => {
               const zInfo = getZoneById(pkg.zoneId, effectiveZones);
               const isExpanded = expandedPkgId === pkg.id;
               const transferCount = pkg.transferLog?.length ?? 0;
               const isReturned = pkg.status === 'returned';
+              const isNoId = isSyntheticNoId(pkg.code);
               const { prefix, last5 } = splitTrackingIdHighlight(pkg.code);
 
               return (
@@ -420,10 +535,19 @@ export default function SessionHistoryView({
                   <View style={styles.pkgRowTop}>
                     <View style={styles.pkgRowLeft}>
                       <View style={[styles.zoneDot, { backgroundColor: zInfo.colorHex }]} />
-                      <Text style={styles.pkgCode}>
-                        #{prefix ? <Text style={styles.pkgCodePrefix}>{prefix}</Text> : null}
-                        <Text style={styles.pkgCodeLast5}>{last5}</Text>
-                      </Text>
+                      {isNoId ? (
+                        <View style={styles.noIdBadgeRow}>
+                          <View style={styles.noIdBadge}>
+                            <Text style={styles.noIdBadgeText}>Sin ID</Text>
+                          </View>
+                          <Text style={styles.pkgCodePrefix}>{pkg.code}</Text>
+                        </View>
+                      ) : (
+                        <Text style={styles.pkgCode}>
+                          #{prefix ? <Text style={styles.pkgCodePrefix}>{prefix}</Text> : null}
+                          <Text style={styles.pkgCodeLast5}>{last5}</Text>
+                        </Text>
+                      )}
                     </View>
                     <Text
                       style={[
@@ -443,16 +567,28 @@ export default function SessionHistoryView({
                       <Text style={styles.pkgMeta}>
                         Por {pkg.scannedBy} ({formatTime(pkg.scannedAt)})
                         {transferCount > 0 ? ` · ${transferCount} cambio(s)` : ''}
+                        {pkg.reconciledFrom ? ' · Guía vinculada' : ''}
                       </Text>
                     </View>
                     {!isReturned && (
-                      <TouchableOpacity
-                        style={styles.reassignButton}
-                        onPress={() => handleOpenReassign(pkg)}
-                        activeOpacity={0.8}
-                      >
-                        <Text style={styles.reassignButtonText}>Cambiar colonia</Text>
-                      </TouchableOpacity>
+                      <View style={styles.pkgActionsRow}>
+                        {isNoId && (
+                          <TouchableOpacity
+                            style={styles.linkGuideButton}
+                            onPress={() => handleOpenReconcile(pkg)}
+                            activeOpacity={0.8}
+                          >
+                            <Text style={styles.linkGuideButtonText}>Vincular guía</Text>
+                          </TouchableOpacity>
+                        )}
+                        <TouchableOpacity
+                          style={styles.reassignButton}
+                          onPress={() => handleOpenReassign(pkg)}
+                          activeOpacity={0.8}
+                        >
+                          <Text style={styles.reassignButtonText}>Cambiar colonia</Text>
+                        </TouchableOpacity>
+                      </View>
                     )}
                   </View>
 
@@ -549,6 +685,67 @@ export default function SessionHistoryView({
                   disabled={reassignBusy}
                   onPress={() => setReassigningPkg(null)}
                 />
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {/* MODAL: LINK / RECONCILE REAL TRACKING ID ON NOID-* PACKAGE */}
+        <Modal
+          visible={reconcilingPkg !== null}
+          transparent
+          animationType="slide"
+          onRequestClose={() => !reconcileBusy && setReconcilingPkg(null)}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalContent}>
+              <Text style={styles.modalTitle}>Vincular Guía Manual</Text>
+              {reconcilingPkg && (() => {
+                const curZ = getZoneById(reconcilingPkg.zoneId, effectiveZones);
+                return (
+                  <View style={styles.reassignTrackingBox}>
+                    <Text style={styles.reassignTrackingLabel}>Registro temporal</Text>
+                    <Text style={styles.pkgCode}>{reconcilingPkg.code}</Text>
+                    <View style={styles.reassignCurrentRow}>
+                      <View style={[styles.zoneDot, { backgroundColor: curZ.colorHex }]} />
+                      <Text style={styles.reassignCurrentText}>
+                        {curZ.zoneName} · {reconcilingPkg.scannedBy} ({formatTime(reconcilingPkg.scannedAt)})
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })()}
+
+              <Text style={styles.reconcileHint}>
+                Ingresa la guía real del paquete para reemplazar el ID temporal sin alterar el conteo de la sesión.
+              </Text>
+              <TextInput
+                style={styles.searchInput}
+                placeholder="Ej. 48669439815"
+                value={reconcileCodeInput}
+                onChangeText={setReconcileCodeInput}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!reconcileBusy}
+              />
+
+              <View style={styles.reconcileModalButtons}>
+                <TouchableOpacity
+                  style={styles.reconcileCancelBtn}
+                  disabled={reconcileBusy}
+                  onPress={() => setReconcilingPkg(null)}
+                >
+                  <Text style={styles.reconcileCancelText}>Cancelar</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.reconcileSaveBtn, reconcileBusy && { opacity: 0.6 }]}
+                  disabled={reconcileBusy}
+                  onPress={() => void handleConfirmReconcile()}
+                >
+                  <Text style={styles.reconcileSaveText}>
+                    {reconcileBusy ? 'Vinculando...' : 'Guardar guía'}
+                  </Text>
+                </TouchableOpacity>
               </View>
             </View>
           </View>
@@ -681,18 +878,35 @@ const styles = StyleSheet.create({
   zoneCountPill: { backgroundColor: COLORS.background, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 4, minWidth: 36, alignItems: 'center' },
   zoneCountText: { fontSize: 14, fontWeight: 'bold', color: COLORS.accent },
 
+  filterChipsRow: { flexDirection: 'row', gap: 8, marginTop: 8 },
+  filterChip: { paddingHorizontal: 11, paddingVertical: 6, borderRadius: 16, borderWidth: 1, borderColor: COLORS.accent, backgroundColor: COLORS.white },
+  filterChipActive: { backgroundColor: COLORS.accent },
+  filterChipText: { fontSize: 12, fontWeight: 'bold', color: COLORS.accent },
+  filterChipTextActive: { color: COLORS.white },
   searchInput: { borderWidth: 1, borderColor: '#ccc', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, marginTop: 8, marginBottom: 8, fontSize: 14 },
   pkgRow: { paddingVertical: 9, borderBottomWidth: 1, borderColor: '#eee' },
   pkgRowTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  pkgRowLeft: { flexDirection: 'row', alignItems: 'center' },
+  pkgRowLeft: { flexDirection: 'row', alignItems: 'center', flexShrink: 1 },
+  noIdBadgeRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  noIdBadge: { backgroundColor: COLORS.primary, borderWidth: 1, borderColor: COLORS.accent, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1 },
+  noIdBadgeText: { fontSize: 10, fontWeight: 'bold', color: COLORS.accent },
   pkgRowMiddle: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 3 },
+  pkgActionsRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   pkgCode: { fontSize: 14, fontWeight: '600', color: COLORS.text },
   pkgCodePrefix: { fontSize: 13, color: '#666', fontWeight: '500' },
   pkgCodeLast5: { fontSize: 16, color: COLORS.accent, fontWeight: 'bold' },
   pkgStatus: { fontSize: 11, fontWeight: 'bold', color: COLORS.accent },
   pkgMeta: { fontSize: 12, color: '#666', marginTop: 2 },
+  linkGuideButton: { backgroundColor: COLORS.primary, borderWidth: 1, borderColor: COLORS.accent, borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5 },
+  linkGuideButtonText: { color: COLORS.accent, fontSize: 11, fontWeight: 'bold' },
   reassignButton: { borderWidth: 1, borderColor: COLORS.accent, borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5, backgroundColor: COLORS.white },
   reassignButtonText: { color: COLORS.accent, fontSize: 11, fontWeight: 'bold' },
+  reconcileHint: { fontSize: 12, color: '#555', marginTop: 6 },
+  reconcileModalButtons: { flexDirection: 'row', gap: 10, marginTop: 6 },
+  reconcileCancelBtn: { flex: 1, borderWidth: 1, borderColor: '#ccc', borderRadius: 8, paddingVertical: 10, alignItems: 'center', backgroundColor: COLORS.white },
+  reconcileCancelText: { fontSize: 13, fontWeight: 'bold', color: COLORS.text },
+  reconcileSaveBtn: { flex: 1, borderRadius: 8, paddingVertical: 10, alignItems: 'center', backgroundColor: COLORS.accent },
+  reconcileSaveText: { fontSize: 13, fontWeight: 'bold', color: COLORS.white },
   transferLogBox: { marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderColor: '#eee' },
   transferLogLine: { fontSize: 12, color: COLORS.text, marginTop: 2 },
 

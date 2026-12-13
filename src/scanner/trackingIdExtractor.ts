@@ -146,3 +146,22 @@ export function isSyntheticNoId(code: string | null | undefined): boolean {
   if (!code) return false;
   return /^NOID-/i.test(code.trim());
 }
+
+/**
+ * Validates and normalizes a manual or pasted tracking ID for NOID-* reconciliation.
+ * Accepts MELI QR JSON/URL payloads, 1D tracking digits, or 6–32 char alphanumeric IDs;
+ * rejects NOID-* placeholders, SESSION-* codes, and malformed strings.
+ */
+export function normalizeManualTrackingCode(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const extracted = extractTrackingIdFromQr(trimmed) ?? extractTrackingIdFrom1D(trimmed);
+  const candidate = (extracted ?? trimmed.replace(/\s+/g, '')).trim();
+  if (!candidate || isSyntheticNoId(candidate) || SESSION_QR_RE.test(candidate)) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9_-]{6,32}$/.test(candidate)) {
+    return null;
+  }
+  return candidate;
+}

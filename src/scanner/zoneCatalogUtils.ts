@@ -1,4 +1,6 @@
 import { cleanColonia } from '../../utils/coloniaNormalizer';
+import { isSyntheticNoId } from './trackingIdExtractor';
+import type { ParsedMeliLabel } from './types';
 
 export const HIGH_CONTRAST_ZONE_PALETTE = [
   '#16A34A', // Green
@@ -265,4 +267,52 @@ export function buildParticipantKey(rawName: string): string {
     .replace(/^_+|_+$/g, '')
     .slice(0, 48);
   return slug || 'operador';
+}
+
+const UNRESOLVED_QUEUE_STORAGE_PREFIX = '@escanermeli/unresolved_queue_v1::';
+
+export function getUnresolvedQueueStorageKey(sessionId: string): string {
+  return `${UNRESOLVED_QUEUE_STORAGE_PREFIX}${sessionId.trim()}`;
+}
+
+/**
+ * Validates and deduplicates persisted local "Sin zona" queue entries,
+ * preserving strictly zero-PII logistics fields only.
+ */
+export function sanitizeUnresolvedQueue(raw: unknown): ParsedMeliLabel[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: ParsedMeliLabel[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Partial<ParsedMeliLabel>;
+    const trackingId = typeof candidate.trackingId === 'string' ? candidate.trackingId.trim() : '';
+    if (!trackingId || isSyntheticNoId(trackingId) || seen.has(trackingId)) continue;
+    seen.add(trackingId);
+
+    out.push({
+      trackingId,
+      matchedZoneId: null,
+      matchedColonia: null,
+      rawColoniaHint:
+        typeof candidate.rawColoniaHint === 'string' && candidate.rawColoniaHint.trim()
+          ? candidate.rawColoniaHint.trim()
+          : null,
+      postalCode:
+        typeof candidate.postalCode === 'string' && candidate.postalCode.trim()
+          ? candidate.postalCode.trim()
+          : null,
+      stationCode:
+        typeof candidate.stationCode === 'string' && candidate.stationCode.trim()
+          ? candidate.stationCode.trim()
+          : null,
+      rawSnippet:
+        typeof candidate.rawSnippet === 'string' && candidate.rawSnippet.trim()
+          ? candidate.rawSnippet.trim()
+          : null,
+    });
+  }
+
+  return out;
 }

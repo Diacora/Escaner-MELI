@@ -19,6 +19,11 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from '../../firebaseConfig';
+import {
+  isSyntheticNoId,
+  normalizeManualTrackingCode,
+} from '../scanner/trackingIdExtractor';
+export { normalizeManualTrackingCode };
 import type { DynamicZoneEntry } from '../scanner/types';
 import {
   DuplicateColoniaError,
@@ -115,6 +120,7 @@ export interface PackageDoc {
   updatedAt?: Timestamp | null;
   returnedAt?: Timestamp | null;
   transferLog: TransferLogEntry[];
+  reconciledFrom?: string;
 }
 
 export interface LiveFeedPackage extends PackageDoc {
@@ -214,6 +220,17 @@ export interface ResolveNeedsReviewInput {
 
 export interface ResolveNeedsReviewResult {
   alreadyResolved: boolean;
+}
+
+export interface ReconcileNoIdPackageInput {
+  sessionId: string;
+  noIdCode: string;
+  newCode: string;
+}
+
+export interface ReconcileNoIdPackageResult {
+  oldCode: string;
+  newCode: string;
 }
 
 function getTimestampMs(
@@ -1404,6 +1421,87 @@ export async function resolveNeedsReviewPackage({
     }
 
     return { alreadyResolved: false };
+  });
+}
+
+export async function reconcileNoIdPackage({
+  sessionId,
+  noIdCode,
+  newCode,
+}: ReconcileNoIdPackageInput): Promise<ReconcileNoIdPackageResult> {
+  const cleanSessionId = sessionId.trim();
+  const cleanOldCode = noIdCode.trim();
+  const cleanNewCode = normalizeManualTrackingCode(newCode);
+
+  if (!cleanSessionId || !isSyntheticNoId(cleanOldCode)) {
+    throw new Error('Solo se pueden vincular registros Sin ID (NOID-*).');
+  }
+  if (!cleanNewCode) {
+    throw new Error('Ingresa una guía válida (6–32 caracteres alfanuméricos, sin espacios).');
+  }
+
+  const sessionRef = doc(db, 'sessions', cleanSessionId);
+  const oldRef = doc(db, 'sessions', cleanSessionId, 'packages', cleanOldCode);
+  const newRef = doc(db, 'sessions', cleanSessionId, 'packages', cleanNewCode);
+
+  return runTransaction(db, async (transaction) => {
+    const [sessionSnap, oldSnap, newSnap] = await Promise.all([
+      transaction.get(sessionRef),
+      transaction.get(oldRef),
+      transaction.get(newRef),
+    ]);
+
+    if (!oldSnap.exists()) {
+      throw new PackageNotFoundError(cleanOldCode, 'El registro Sin ID ya no existe en esta sesión.');
+    }
+
+    const oldData = oldSnap.data() as Partial<PackageDoc>;
+    if (oldData.status === 'returned') {
+      throw new AlreadyReturnedError(cleanOldCode);
+    }
+
+    if (newSnap.exists()) {
+      const existingData = newSnap.data() as Partial<PackageDoc>;
+      const existingBy = existingData.scannedBy || 'otro operador';
+      throw new DuplicatePackageError(cleanNewCode, existingBy);
+    }
+
+    // Atomically create the real tracking-ID doc and remove the synthetic NOID-* doc
+    // without modifying session aggregate counts (zero double-counting).
+    transaction.set(
+      newRef,
+      stripUndefinedDeep({
+        code: cleanNewCode,
+        colonia: oldData.colonia || 'SIN COLONIA',
+        cp: oldData.cp ?? null,
+        ...(oldData.rawColoniaHint ? { rawColoniaHint: oldData.rawColoniaHint } : {}),
+        zoneId: oldData.zoneId || UNASSIGNED_ZONE_ID,
+        assignedTo: oldData.assignedTo || UNASSIGNED_ZONE_FALLBACK.driverName,
+        status: oldData.status || 'scanned',
+        scannedBy: oldData.scannedBy || 'Operador',
+        scannedAt: oldData.scannedAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        transferLog: Array.isArray(oldData.transferLog) ? oldData.transferLog : [],
+        reconciledFrom: cleanOldCode,
+      })
+    );
+
+    transaction.delete(oldRef);
+
+    if (sessionSnap.exists()) {
+      transaction.set(
+        sessionRef,
+        stripUndefinedDeep({
+          updatedAt: serverTimestamp(),
+        }),
+        { merge: true }
+      );
+    }
+
+    return {
+      oldCode: cleanOldCode,
+      newCode: cleanNewCode,
+    };
   });
 }
 
