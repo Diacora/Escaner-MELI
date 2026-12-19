@@ -560,6 +560,24 @@ export function useMeliScanner({
   const handleCodeScanned = useCallback(
     (codes: Code[]) => {
       const current = stateRef.current;
+      // TEMP DEBUG: inspect every raw code from VisionCamera + extractor result before any early return
+      const debugPayload = (codes ?? []).map((code) => ({
+        type: code.type,
+        value: code.value,
+        extracted:
+          code.type === 'qr'
+            ? extractTrackingIdFromQr(code.value)
+            : code.type === 'unknown'
+              ? null
+              : extractTrackingIdFrom1D(code.value),
+      }));
+      console.log('[CodeScanner DEBUG]', {
+        paused: current.paused,
+        mode: current.scanMode,
+        lookup: current.lookupScanActive,
+        codes: debugPayload,
+      });
+
       if (current.paused || !codes || codes.length === 0) return;
 
       const trackingId = extractTrackingIdFromCodes(codes);

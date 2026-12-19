@@ -83,6 +83,46 @@ index 76b6ab0..1e67c68 100644
      return getMaxFieldOfView(focalLengths, sensorSize)
    }
  }
+diff --git a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraSession+Configuration.kt b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraSession+Configuration.kt
+index 1e9c0de..1237a4f 100644
+--- a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraSession+Configuration.kt
++++ b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/core/CameraSession+Configuration.kt
+@@ -2,6 +2,7 @@ package com.mrousavy.camera.core
+ 
+ import android.annotation.SuppressLint
+ import android.util.Log
++import android.util.Size
+ import androidx.annotation.OptIn
+ import androidx.camera.core.CameraSelector
+ import androidx.camera.core.CameraState
+@@ -220,7 +221,15 @@ internal fun CameraSession.configureOutputs(configuration: CameraConfiguration)
+   val codeScannerConfig = configuration.codeScanner as? CameraConfiguration.Output.Enabled<CameraConfiguration.CodeScanner>
+   if (codeScannerConfig != null) {
+     Log.i(CameraSession.TAG, "Creating CodeScanner output...")
+-    val analyzer = ImageAnalysis.Builder().build()
++    val targetSize = Size(1280, 720)
++    val resolutionSelector = ResolutionSelector.Builder()
++      .forSize(targetSize)
++      .setAllowedResolutionMode(ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION)
++      .build()
++    val analyzer = ImageAnalysis.Builder()
++      .setResolutionSelector(resolutionSelector)
++      .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
++      .build()
+     val pipeline = CodeScannerPipeline(codeScannerConfig.config, callback)
+     analyzer.setAnalyzer(CameraQueues.analyzerExecutor, pipeline)
+     codeScannerOutput = analyzer
+@@ -280,6 +289,10 @@ internal suspend fun CameraSession.configureCamera(provider: ProcessCameraProvid
+   // Bind it all together (must be on UI Thread)
+   Log.i(CameraSession.TAG, "Binding ${useCases.size} use-cases...")
+   camera = provider.bindToLifecycle(this, cameraSelector, *useCases.toTypedArray())
++  Log.i(
++    CameraSession.TAG,
++    "Negotiated resolutions -> Preview: ${previewOutput?.resolutionInfo?.resolution}, CodeScanner: ${codeScannerOutput?.resolutionInfo?.resolution}"
++  )
+   // Notify callback
+   callback.onInitialized()
+ 
 diff --git a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt b/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt
 index 0386478..da42116 100644
 --- a/node_modules/react-native-vision-camera/android/src/main/java/com/mrousavy/camera/react/CameraDevicesManager.kt

@@ -470,7 +470,11 @@ test('extractTrackingIdFromQr supports MELI JSON, numeric, strict MELI URLs and 
     '48669439815'
   );
   assertEqual(extractTrackingIdFrom1D('48669439815'), '48669439815');
+  assertEqual(extractTrackingIdFrom1D(' 4866 9439-815 '), '48669439815');
+  assertEqual(extractTrackingIdFrom1D('000486694398151234'), '000486694398151234');
+  assertEqual(extractTrackingIdFrom1D('12345678'), '12345678');
   assertEqual(extractTrackingIdFrom1D('12345'), null);
+  assertEqual(extractTrackingIdFrom1D('1234567'), null);
 
   // Strict rejections: session QR, sender_id-only JSON, promotional/spoofed domains
   assertEqual(extractTrackingIdFromQr('SESSION-D6675D'), null);

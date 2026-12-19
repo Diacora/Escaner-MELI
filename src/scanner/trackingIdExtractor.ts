@@ -1,4 +1,5 @@
-const TRACKING_1D_RE = /^\d{10,15}$/;
+const TRACKING_ID_RE = /^\d{10,15}$/;
+const TRACKING_1D_RE = /^\d{8,22}$/;
 const STRICT_OCR_LABELED_ID_RE =
   /(?:\bENV[IÍ1]O\b|\bGU[IÍ1]A\b|\bSHIPMENT(?:\s*ID)?\b|\bPACK\s*ID\b|\bTRACKING(?:\s*ID)?\b)\s*[:#.-]?\s*(\d{10,15})\b/i;
 const STANDALONE_OCR_ID_RE = /^\s*(\d{11,15})\s*$/;
@@ -12,12 +13,12 @@ const URL_ID_PARAMS = ['id', 'shipment_id', 'shipmentId', 'shipping_id', 'tracki
 
 export function isValidTrackingId(value: string | null | undefined): boolean {
   if (!value) return false;
-  return TRACKING_1D_RE.test(value.trim());
+  return TRACKING_1D_RE.test(value.trim().replace(/[\s-]+/g, ''));
 }
 
 export function extractTrackingIdFrom1D(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const cleaned = raw.trim();
+  const cleaned = raw.trim().replace(/[\s-]+/g, '');
   return TRACKING_1D_RE.test(cleaned) ? cleaned : null;
 }
 
@@ -40,7 +41,7 @@ export function extractTrackingIdFromQr(raw: string | null | undefined): string 
   if (!trimmed || SESSION_QR_RE.test(trimmed)) return null;
 
   // 1. Plain numeric tracking ID
-  if (TRACKING_1D_RE.test(trimmed)) {
+  if (TRACKING_ID_RE.test(trimmed)) {
     return trimmed;
   }
 
@@ -53,7 +54,7 @@ export function extractTrackingIdFromQr(raw: string | null | undefined): string 
           const val = parsed[key];
           if (val !== undefined && val !== null) {
             const candidate = String(val).trim();
-            if (TRACKING_1D_RE.test(candidate)) return candidate;
+            if (TRACKING_ID_RE.test(candidate)) return candidate;
           }
         }
       }
@@ -76,14 +77,14 @@ export function extractTrackingIdFromQr(raw: string | null | undefined): string 
 
       for (const param of URL_ID_PARAMS) {
         const val = url.searchParams.get(param)?.trim();
-        if (val && TRACKING_1D_RE.test(val)) {
+        if (val && TRACKING_ID_RE.test(val)) {
           return val;
         }
       }
 
       const pathSegments = url.pathname.split('/').filter(Boolean);
       for (const segment of pathSegments) {
-        if (TRACKING_1D_RE.test(segment)) {
+        if (TRACKING_ID_RE.test(segment)) {
           return segment;
         }
       }
