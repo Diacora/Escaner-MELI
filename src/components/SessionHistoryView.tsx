@@ -436,10 +436,7 @@ export default function SessionHistoryView({
 
           <View style={styles.metricsGrid}>
             <View style={styles.metricBox}>
-              <Text style={styles.metricValue}>
-                {counts.total}
-                {selectedSession.expectedCount !== null ? ` / ${selectedSession.expectedCount}` : ''}
-              </Text>
+              <Text style={styles.metricValue}>{counts.total}</Text>
               <Text style={styles.metricLabel}>Escaneados</Text>
             </View>
             <View style={styles.metricBox}>
@@ -818,7 +815,6 @@ export default function SessionHistoryView({
               <View style={styles.sessionStatsRow}>
                 <Text style={styles.sessionStatText}>
                   📦 Escaneados: <Text style={styles.bold}>{session.counts.total}</Text>
-                  {session.expectedCount !== null ? ` / ${session.expectedCount}` : ''}
                 </Text>
                 <Text style={styles.sessionStatText}>
                   ↩️ Devueltos: <Text style={styles.bold}>{session.counts.returned}</Text>

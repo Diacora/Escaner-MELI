@@ -28,7 +28,6 @@ import {
   sortZones,
   subscribeNeedsReviewPackages,
   subscribeSessionSummary,
-  updateSessionExpectedCount,
   type LiveFeedPackage,
   type PackageStatus,
   type ResolvedZone,
@@ -97,11 +96,6 @@ export default function ManagerDashboard({
 }: ManagerDashboardProps) {
   const [summary, setSummary] = useState<SessionDoc | null>(null);
   const [needsReview, setNeedsReview] = useState<LiveFeedPackage[]>([]);
-
-  // Expected count editor
-  const [editingExpected, setEditingExpected] = useState(false);
-  const [expectedInput, setExpectedInput] = useState('');
-  const [savingExpected, setSavingExpected] = useState(false);
 
   // Leader-only: Add dynamic colonia modal
   const [addColoniaVisible, setAddColoniaVisible] = useState(false);
@@ -181,9 +175,6 @@ export default function ManagerDashboard({
 
   const counts = summary?.counts ?? { total: 0, returned: 0, needsReview: 0, byZone: {} };
   const activeCount = Math.max(0, counts.total - counts.returned);
-  const expectedCount = summary?.expectedCount ?? null;
-  const progressRatio =
-    expectedCount && expectedCount > 0 ? Math.min(1, counts.total / expectedCount) : null;
 
   const sessionDrivers = useMemo(() => collectSessionDrivers(zones), [zones]);
 
@@ -269,34 +260,6 @@ export default function ManagerDashboard({
     if (!isLeader || !resolvingPkg?.rawColoniaHint) return false;
     return findDuplicateColoniaZone(resolvingPkg.rawColoniaHint, zones) === null;
   }, [isLeader, resolvingPkg, zones]);
-
-  const openExpectedEditor = () => {
-    setExpectedInput(expectedCount !== null ? String(expectedCount) : '');
-    setEditingExpected(true);
-  };
-
-  const saveExpectedCount = async () => {
-    const trimmed = expectedInput.trim();
-    let parsed: number | null = null;
-    if (trimmed !== '') {
-      const n = Number(trimmed);
-      if (!Number.isFinite(n) || n < 0) {
-        Alert.alert('Error', 'Ingresa un número válido o deja vacío.');
-        return;
-      }
-      parsed = Math.floor(n);
-    }
-
-    setSavingExpected(true);
-    try {
-      await updateSessionExpectedCount(sessionId, parsed);
-      setEditingExpected(false);
-    } catch (err: any) {
-      Alert.alert('Error', err?.message || 'No se pudo actualizar la meta.');
-    } finally {
-      setSavingExpected(false);
-    }
-  };
 
   // --- Leader-only: Add dynamic colonia ---
   const openAddColoniaModal = () => {
@@ -473,7 +436,7 @@ export default function ManagerDashboard({
 
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
-      {/* SUMMARY & PROGRESS CARD */}
+      {/* SUMMARY CARD */}
       <View style={styles.card}>
         <View style={styles.cardHeaderRow}>
           <View>
@@ -500,10 +463,7 @@ export default function ManagerDashboard({
 
         <View style={styles.metricsGrid}>
           <View style={styles.metricBox}>
-            <Text style={styles.metricValue}>
-              {counts.total}
-              {expectedCount !== null ? ` / ${expectedCount}` : ''}
-            </Text>
+            <Text style={styles.metricValue}>{counts.total}</Text>
             <Text style={styles.metricLabel}>Escaneados</Text>
           </View>
           <View style={styles.metricBox}>
@@ -521,54 +481,6 @@ export default function ManagerDashboard({
             <Text style={styles.metricLabel}>Revisión</Text>
           </View>
         </View>
-
-        {progressRatio !== null && (
-          <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${Math.round(progressRatio * 100)}%` }]} />
-          </View>
-        )}
-
-        {/* Expected Count Editor */}
-        {!editingExpected ? (
-          <View style={styles.expectedRow}>
-            <Text style={styles.expectedText}>
-              {expectedCount !== null
-                ? `Meta esperada: ${expectedCount} paquetes`
-                : 'Meta esperada: Sin definir'}
-            </Text>
-            {isLeader && (
-              <TouchableOpacity style={styles.outlineSmallButton} onPress={openExpectedEditor}>
-                <Text style={styles.outlineSmallButtonText}>Editar meta</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        ) : (
-          <View style={styles.expectedEditRow}>
-            <TextInput
-              style={styles.expectedInput}
-              placeholder="Ej. 150 (vacío = sin meta)"
-              keyboardType="number-pad"
-              value={expectedInput}
-              onChangeText={setExpectedInput}
-            />
-            <TouchableOpacity
-              style={styles.accentSmallButton}
-              onPress={saveExpectedCount}
-              disabled={savingExpected}
-            >
-              <Text style={styles.accentSmallButtonText}>
-                {savingExpected ? '...' : 'Guardar'}
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.outlineSmallButton}
-              onPress={() => setEditingExpected(false)}
-              disabled={savingExpected}
-            >
-              <Text style={styles.outlineSmallButtonText}>Cancelar</Text>
-            </TouchableOpacity>
-          </View>
-        )}
       </View>
 
       {/* PER-ZONE BREAKDOWN + LEADER DYNAMIC COLONIAS & DRIVER ASSIGNMENT */}
@@ -1070,23 +982,13 @@ const styles = StyleSheet.create({
   statusBadgeClosed: { backgroundColor: '#666' },
   statusBadgeText: { color: COLORS.white, fontSize: 11, fontWeight: 'bold' },
 
-  metricsGrid: { flexDirection: 'row', gap: 8, marginBottom: 10 },
+  metricsGrid: { flexDirection: 'row', gap: 8 },
   metricBox: { flex: 1, backgroundColor: COLORS.background, borderRadius: 8, paddingVertical: 10, paddingHorizontal: 6, alignItems: 'center' },
   metricValue: { fontSize: 17, fontWeight: 'bold', color: COLORS.accent },
   metricLabel: { fontSize: 11, color: '#666', marginTop: 2 },
 
-  progressTrack: { height: 8, backgroundColor: '#eee', borderRadius: 4, overflow: 'hidden', marginBottom: 10 },
-  progressFill: { height: '100%', backgroundColor: COLORS.accent },
-
-  expectedRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 6, borderTopWidth: 1, borderColor: '#eee' },
-  expectedText: { fontSize: 13, color: COLORS.text, fontWeight: '600' },
-  expectedEditRow: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 6, borderTopWidth: 1, borderColor: '#eee' },
-  expectedInput: { flex: 1, borderWidth: 1, borderColor: '#ccc', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6, fontSize: 14 },
-
   accentSmallButton: { backgroundColor: COLORS.accent, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 6, justifyContent: 'center', alignItems: 'center' },
   accentSmallButtonText: { color: COLORS.white, fontSize: 12, fontWeight: 'bold' },
-  outlineSmallButton: { borderWidth: 1, borderColor: COLORS.accent, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, justifyContent: 'center', alignItems: 'center' },
-  outlineSmallButtonText: { color: COLORS.accent, fontSize: 12, fontWeight: 'bold' },
 
   zoneRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 9, borderBottomWidth: 1, borderColor: '#eee' },
   zoneRowLeft: { flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 },

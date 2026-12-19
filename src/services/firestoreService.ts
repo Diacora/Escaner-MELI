@@ -13,7 +13,6 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
-  updateDoc,
   where,
   type Timestamp,
   type Unsubscribe,
@@ -97,7 +96,8 @@ export interface SessionCounts {
 export interface SessionDoc {
   id: string;
   status: SessionStatus;
-  expectedCount: number | null;
+  /** Legacy optional field preserved for backward compatibility with older session documents. */
+  expectedCount?: number | null;
   createdAt?: Timestamp | null;
   createdBy: string;
   updatedAt?: Timestamp | null;
@@ -267,7 +267,7 @@ function normalizeSessionDoc(id: string, raw: Partial<SessionDoc> | undefined): 
   return {
     id: raw?.id || id,
     status: raw?.status || 'open',
-    expectedCount: typeof raw?.expectedCount === 'number' ? raw.expectedCount : null,
+    ...(typeof raw?.expectedCount === 'number' ? { expectedCount: raw.expectedCount } : {}),
     createdAt: raw?.createdAt ?? null,
     createdBy: raw?.createdBy || '',
     updatedAt: raw?.updatedAt ?? null,
@@ -801,7 +801,6 @@ export async function assignZoneDriver({
 export async function createSession(
   sessionId: string,
   createdBy: string,
-  expectedCount: number | null = null,
   initialZones: ZonesMap = DEFAULT_ZONES
 ): Promise<void> {
   const cleanSessionId = sessionId.trim();
@@ -830,7 +829,6 @@ export async function createSession(
         stripUndefinedDeep({
           status: 'open',
           updatedAt: serverTimestamp(),
-          ...(expectedCount !== null ? { expectedCount } : {}),
           participants: {
             [leaderKey]: existingLeader
               ? { ...existingLeader, name: cleanCreator, role: 'leader' as const }
@@ -847,7 +845,6 @@ export async function createSession(
       stripUndefinedDeep({
         id: cleanSessionId,
         status: 'open',
-        expectedCount,
         createdAt: serverTimestamp(),
         createdBy: cleanCreator,
         updatedAt: serverTimestamp(),
@@ -1039,7 +1036,6 @@ export async function registerPackage({
         stripUndefinedDeep({
           id: cleanSessionId,
           status: 'open',
-          expectedCount: null,
           createdAt: serverTimestamp(),
           createdBy: cleanOperator,
           updatedAt: serverTimestamp(),
@@ -1295,28 +1291,6 @@ export function subscribeSessionSummary(
     (error) => {
       if (onError) onError(error);
     }
-  );
-}
-
-export async function updateSessionExpectedCount(
-  sessionId: string,
-  expectedCount: number | null
-): Promise<void> {
-  const cleanSessionId = sessionId.trim();
-  if (!cleanSessionId) return;
-
-  const sanitized =
-    expectedCount === null || !Number.isFinite(expectedCount)
-      ? null
-      : Math.max(0, Math.floor(expectedCount));
-
-  const sessionRef = doc(db, 'sessions', cleanSessionId);
-  await updateDoc(
-    sessionRef,
-    stripUndefinedDeep({
-      expectedCount: sanitized,
-      updatedAt: serverTimestamp(),
-    })
   );
 }
 

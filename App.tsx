@@ -100,7 +100,6 @@ export default function App() {
   const [sessionId, setSessionId] = useState('');
   const [scanMode, setScanMode] = useState<ScanMode>('sort');
   const [activeTab, setActiveTab] = useState<ActiveTab>('scanner');
-  const [expectedCountInput, setExpectedCountInput] = useState('');
   const [loginHistoryVisible, setLoginHistoryVisible] = useState(false);
   const [lookupScanActive, setLookupScanActive] = useState(false);
   const [lookupPrefillCode, setLookupPrefillCode] = useState<string | null>(null);
@@ -678,10 +677,9 @@ export default function App() {
     setOperatorName(trimmedName);
     setSessionId(newSessionId);
     setRole('leader');
-    setExpectedCountInput('');
     sessionRef.current = { ...sessionRef.current, sessionId: newSessionId, operatorName: trimmedName, role: 'leader' };
     persistSession({ sessionId: newSessionId, operatorName: trimmedName, role: 'leader' });
-    createSession(newSessionId, trimmedName, null, zonesRef.current).catch(() => {});
+    createSession(newSessionId, trimmedName, zonesRef.current).catch(() => {});
     setLeaderQRVisible(true);
   };
 
@@ -728,13 +726,6 @@ export default function App() {
     const active = sessionRef.current;
     if (active.sessionId && active.operatorName) {
       persistSession({ sessionId: active.sessionId, operatorName: active.operatorName, role: 'leader' });
-      const trimmedMeta = expectedCountInput.trim();
-      if (trimmedMeta !== '') {
-        const parsed = Number(trimmedMeta);
-        if (Number.isFinite(parsed) && parsed >= 0) {
-          createSession(active.sessionId, active.operatorName, Math.floor(parsed)).catch(() => {});
-        }
-      }
     }
     setLeaderQRVisible(false);
     setActiveTab('scanner');
@@ -822,7 +813,6 @@ export default function App() {
             setRole(null);
             setScanMode('sort');
             setActiveTab('scanner');
-            setExpectedCountInput('');
             setLookupScanActive(false);
             setLookupPrefillCode(null);
             setCameraErrorBanner(null);
@@ -1384,13 +1374,6 @@ export default function App() {
               <QRCode value={sessionId} size={185} />
             </View>
             <Text style={{ fontWeight: 'bold', marginBottom: 14, textAlign: 'center' }}>{sessionId}</Text>
-            <TextInput
-              style={[styles.input, { marginBottom: 14 }]}
-              placeholder="Meta de paquetes (opcional, ej. 150)"
-              keyboardType="number-pad"
-              value={expectedCountInput}
-              onChangeText={setExpectedCountInput}
-            />
             <TouchableOpacity style={styles.buttonPrimary} onPress={startLeaderSession}>
               <Text style={styles.buttonText}>Comenzar a Escanear</Text>
             </TouchableOpacity>
